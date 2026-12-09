@@ -31,6 +31,18 @@ public sealed class MimClientTests : IDisposable
         Assert.Equal("BAD_JSON", ex.Code);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "[{\"patientId\":\"SYNTH_PID\",\"patientName\":\"SYNTH^NAME\"")]
+    [InlineData(HttpStatusCode.InternalServerError, "[{\"patientId\":\"SYNTH_PID\",\"patientName\":\"SYNTH^NAME\"}]")]
+    public async Task A_failed_response_body_never_reaches_the_exception_message(HttpStatusCode status, string body)
+    {
+        var mim = Client(_ => Respond(status, body));
+
+        var ex = await Assert.ThrowsAsync<MimApiException>(() => mim.GetJobHistoryAsync("job-1", CancellationToken.None));
+        Assert.DoesNotContain("SYNTH_PID", ex.Message);
+        Assert.DoesNotContain("SYNTH^NAME", ex.Message);
+    }
+
     [Fact]
     public async Task A_missing_token_while_polling_is_a_classified_api_error()
     {

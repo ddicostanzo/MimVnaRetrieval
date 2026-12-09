@@ -386,13 +386,17 @@ public sealed class MimAssistantClient
         using var resp = await _factory.CreateClient(HttpClientName).SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-            throw new MimApiException((int)resp.StatusCode, TryError(body)?.MachineParsableError, Truncate(body, 500));
+        {
+            // Never the raw body: job-history and activity responses carry patient fields, and this message is logged.
+            var err = TryError(body);
+            throw new MimApiException((int)resp.StatusCode, err?.MachineParsableError, Truncate(err?.UserFriendlyMessage, 500));
+        }
         T? value;
         try { value = JsonSerializer.Deserialize<T>(body, MimJson.Options); }
         catch (JsonException ex)
         {
             // e.g. a proxy or login page returned with 200, or a schema change.
-            throw new MimApiException((int)resp.StatusCode, "BAD_JSON", $"{ex.Message} Body: {Truncate(body, 200)}");
+            throw new MimApiException((int)resp.StatusCode, "BAD_JSON", $"{ex.Message} ({body.Length} chars)");
         }
         return value ?? throw new MimApiException((int)resp.StatusCode, "EMPTY", "Empty response body.");
     }
