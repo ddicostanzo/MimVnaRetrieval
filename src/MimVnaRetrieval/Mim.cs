@@ -493,15 +493,16 @@ public sealed class MimAssistantClient
                 {
                     // Job IDs are stored in VARCHAR(64) and comma-joined; anything else cannot be tracked safely.
                     if (fb.JobIds!.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > MaxJobIdLength || id.Contains(',')))
-                        return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_JOB_ID", Truncate(text, 500));
+                        return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_JOB_ID", $"Response body: {text.Length} chars.");
                     return new(TransferOutcome.Accepted, fb.JobIds!, null, null);
                 }
-                return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_RESPONSE", Truncate(text, 500));
+                return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_RESPONSE", $"Response body: {text.Length} chars.");
             }
 
             var err = TryError(text);
             var code = err?.MachineParsableError;
-            var msg = err?.UserFriendlyMessage ?? Truncate(text, 500);
+            // Never the raw body: Message is logged and stored, and MIM responses can carry patient fields.
+            var msg = err?.UserFriendlyMessage ?? $"Response body: {text.Length} chars.";
             _log.LogInformation("POST /transfer returned {Status} {Code}", (int)resp.StatusCode, code);
 
             if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
