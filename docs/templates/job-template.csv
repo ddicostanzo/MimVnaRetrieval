@@ -1,0 +1,21 @@
+#!MIMJOB v1
+#
+# Job template. Replace every <placeholder> with a real value.
+# Delete the protocol, description and exclude-series lines if you do not need them:
+# a placeholder left in those lines is accepted as text and no error tells you.
+# Lines that start with #MIM are directives. Other lines that start with # are comments.
+#
+#MIM --job-name=<job-name>
+#MIM --owner=<your-username>
+#MIM --protocol=<irb-or-project-number>
+#MIM --description=<short-description>
+#MIM --destination=<destination-patient-list>
+#MIM --modalities=<modalities>
+#MIM --window-days=<days>
+#MIM --selection=<selection-rule>
+#MIM --exclude-series=<terms-separated-by-semicolons>
+#MIM --on-row-error=<reject-or-skip>
+#
+request_id,mrn,reference_date,study_description_contains,comment
+ROW-001,SYNTH0001,2025-01-15,,first example row
+ROW-002,SYNTH0002,2025-02-20,BRAIN,second example row

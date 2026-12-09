@@ -1,0 +1,629 @@
+using System.Text.Json;
+using Microsoft.Extensions.Options;
+
+namespace MimVnaRetrieval;
+
+/// <summary>
+/// The engine: a hosted service that moves every transfer, request and job through its state machine. All state
+/// lives in SQL Server, so the service can stop and restart at any point. Every EnginePollSeconds, and only while
+/// this instance holds the engine lock (<see cref="SingleInstanceGuard"/>), one tick runs these passes in order:
+///   1. apply cancellations: pending work of jobs flagged CancelRequested is cancelled; transfers already submitted to MIM keep running;
+///   2. poll SUBMITTED transfers: FINISHED, failed in MIM, or still unfinished after the stall limit (then FAILED);
+///   3. reconcile UNKNOWN transfers (outcome of the POST was uncertain), see below;
+///   4. submit pending VNA retrievals, limited by MaxConcurrentRetrievals and the job's --max-concurrent;
+///   5. select series for requests whose retrievals are all terminal (<see cref="SelectionEngine"/>) and queue copy transfers;
+///   6. submit pending copy transfers (staging list to destination), limited by MaxConcurrentCopies;
+///   7. close requests whose copy transfers are all terminal;
+///   8. close jobs with no open requests or active transfers, then write result files.
+/// Reconciliation looks at MIM's recent activity for jobs created by the API rule. A MIM job is adopted (the transfer
+/// becomes SUBMITTED) only if every series it lists fits the transfer, it is not attached to another transfer, and no
+/// other UNKNOWN transfer fits it. If a job might be this transfer's but cannot be attributed yet (possible &gt; 0),
+/// the transfer is held, never resubmitted, and FAILED for manual review once it is older than the stall limit.
+/// Only when nothing fits, and the transfer is older than ReconcileGraceMinutes, is it requeued for resubmission,
+/// up to MaxSubmitAttempts submissions, after which it is FAILED.
+/// </summary>
+public sealed class Orchestrator : BackgroundService
+{
+    private const string ApiRulePrefix = "MIM Assistant API Rule Transfer";
+    private static readonly string[] AllMimStatuses =
+        { "WAITING", "RUNNING", "STUDY_ARCHIVE_WAIT", "RETRY_ON_FAIL", "FINISHED", "FAILED", "CANT_RETRY", "REJECTED", "CANCELLED" };
+    private static readonly HashSet<string> MimFailed = new(StringComparer.OrdinalIgnoreCase) { "FAILED", "CANT_RETRY", "REJECTED", "CANCELLED" };
+
+    private readonly ServiceOptions _opt;
+    private readonly Repository _repo;
+    private readonly MimAssistantClient _mim;
+    private readonly ResultWriter _writer;
+    private readonly SingleInstanceGuard _guard;
+    private readonly ILogger<Orchestrator> _log;
+    private readonly Dictionary<long, JobRecord> _jobCache = new();
+
+    /// <summary>Set when MIM refuses submissions outright (token/auth/throttling); both submit passes wait until then.</summary>
+    private DateTimeOffset _submitPausedUntil = DateTimeOffset.MinValue;
+    private static readonly TimeSpan SubmitPause = TimeSpan.FromMinutes(5);
+
+    /// <summary>Creates the engine with the services it drives. Nothing runs until the host starts it.</summary>
+    /// <param name="opt">Service settings; <c>Value</c> is read once.</param>
+    /// <param name="repo">Database access for jobs, requests and transfers.</param>
+    /// <param name="mim">Client for the MIM Assistant API.</param>
+    /// <param name="writer">Writes result files for finished jobs.</param>
+    /// <param name="guard">Single-instance lock; the tick runs only while it is held.</param>
+    /// <param name="log">Logger for engine events.</param>
+    public Orchestrator(IOptions<ServiceOptions> opt, Repository repo, MimAssistantClient mim, ResultWriter writer,
+                        SingleInstanceGuard guard, ILogger<Orchestrator> log)
+    {
+        _guard = guard;
+        _opt = opt.Value;
+        _repo = repo;
+        _mim = mim;
+        _writer = writer;
+        _log = log;
+    }
+
+    /// <summary>
+    /// Waits 5 seconds, then runs one tick every EnginePollSeconds until the host stops. A tick is skipped when this instance
+    /// does not hold the engine lock. An exception in a tick is logged and the loop carries on with the next one.
+    /// </summary>
+    /// <param name="ct">Host shutdown token; cancellation ends the loop quietly.</param>
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        try { await Task.Delay(TimeSpan.FromSeconds(5), ct); } catch (OperationCanceledException) { return; }
+
+        while (!ct.IsCancellationRequested)
+        {
+            _jobCache.Clear();
+            try { if (await _guard.EnsureHeldAsync(ct)) await TickAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { _log.LogError(ex, "Engine tick failed; retrying next cycle."); }
+
+            try { await Task.Delay(TimeSpan.FromSeconds(_opt.EnginePollSeconds), ct); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private async Task TickAsync(CancellationToken ct)
+    {
+        await ApplyCancellationsAsync(ct);
+        await PollSubmittedAsync(ct);
+        await ReconcileUnknownAsync(ct);
+        await SubmitPendingAsync("RETRIEVE", _opt.MaxConcurrentRetrievals, ct);
+        await RunSelectionAsync(ct);
+        await SubmitPendingAsync("COPY", _opt.MaxConcurrentCopies, ct);
+        await CloseRequestsAsync(ct);
+        await CloseJobsAsync(ct);
+    }
+
+    private async Task<JobRecord?> JobAsync(long jobId, CancellationToken ct)
+    {
+        if (_jobCache.TryGetValue(jobId, out var j)) return j;
+        j = await _repo.GetJobAsync(jobId, ct);
+        if (j is not null) _jobCache[jobId] = j;
+        return j;
+    }
+
+    /// <summary>
+    /// Runs one item's work so that an unexpected failure is logged and the loop moves on to the next item,
+    /// instead of aborting the whole tick (and every later step) for as long as that item exists.
+    /// </summary>
+    private async Task IsolateAsync(string what, Func<Task> work, CancellationToken ct)
+    {
+        try { await work(); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { _log.LogError(ex, "{What} failed; continuing with the next item.", what); }
+    }
+
+    /// <summary>
+    /// UNKNOWN -> SUBMITTED with the given MIM job IDs. If MIM returned a job ID that another transfer already
+    /// tracks (unique index), the transfer is failed for manual review rather than left UNKNOWN, where it could
+    /// eventually be resubmitted.
+    /// </summary>
+    private async Task<bool> MarkSubmittedOrFlagConflictAsync(TransferRecord t, IReadOnlyList<string> jobIds, CancellationToken ct)
+    {
+        var additional = jobIds.Count > 1 ? string.Join(",", jobIds.Skip(1)) : null;
+        try
+        {
+            await _repo.MarkSubmittedAsync(t.TransferId, t.ClaimToken, jobIds[0], additional, ct);
+            return true;
+        }
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        {
+            var why = $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM.";
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, why, ct);
+            await _repo.AuditAsync(t.JobId, t.TransferId, "MIM_JOB_ID_CONFLICT", why, ct);
+            _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
+            return false;
+        }
+    }
+
+    private static bool IsTransient(Exception ex, CancellationToken ct) =>
+        ex is HttpRequestException || ex is MimApiException || (ex is TaskCanceledException && !ct.IsCancellationRequested);
+
+    // 1 ----------------------------------------------------------------------------------------
+    private async Task ApplyCancellationsAsync(CancellationToken ct)
+    {
+        foreach (var job in await _repo.GetJobsByStatusAsync(new[] { JobStatus.Validated, JobStatus.Running }, ct))
+        {
+            if (!job.CancelRequested) continue;
+            await _repo.CancelJobWorkAsync(job.JobId, ct);
+            await _repo.AuditAsync(job.JobId, null, "JOB_CANCELLED",
+                "Pending work cancelled. Transfers already submitted to MIM continue to completion and are still tracked.", ct);
+            _log.LogWarning("Job {JobId} cancelled.", job.JobId);
+        }
+    }
+
+    // 2 ----------------------------------------------------------------------------------------
+    /// <summary>
+    /// Pass 2: reads the MIM job history of every SUBMITTED transfer (all its job IDs). All FINISHED: a retrieval stores its
+    /// series and finishes; a copy that matched fewer series than expected FAILS. Some failed in MIM (FAILED, CANT_RETRY,
+    /// REJECTED, CANCELLED) and the rest FINISHED: FAILED. Still unfinished after RetrievalStallMinutes or CopyStallMinutes:
+    /// FAILED, with a note to verify in MIM. A job history MIM no longer has also FAILS, but only once past the stall limit.
+    /// Otherwise only the checked time is updated.
+    /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is logged
+    /// and the loop moves to the next.
+    /// </summary>
+    /// <param name="ct">Cancels the database and MIM calls.</param>
+    internal async Task PollSubmittedAsync(CancellationToken ct)
+    {
+        foreach (var t in await _repo.GetTransfersByStatusAsync(TransferStatus.Submitted, ct))
+            await IsolateAsync($"Polling transfer {t.TransferId}", () => PollOneAsync(t, ct), ct);
+    }
+
+    private async Task PollOneAsync(TransferRecord t, CancellationToken ct)
+    {
+        var ids = new List<string> { t.MimJobId! };
+        if (!string.IsNullOrEmpty(t.AdditionalMimJobIds))
+            ids.AddRange(t.AdditionalMimJobIds.Split(',', StringSplitOptions.RemoveEmptyEntries));
+
+        var histories = new List<MimJobHistory>();
+        bool missing = false;
+        try
+        {
+            foreach (var id in ids)
+            {
+                var h = await _mim.GetJobHistoryAsync(id, ct);
+                if (h is null) missing = true; else histories.Add(h);
+            }
+        }
+        catch (Exception ex) when (IsTransient(ex, ct))
+        {
+            _log.LogWarning(ex, "Could not poll transfer {TransferId}; will retry.", t.TransferId);
+            return;
+        }
+
+        var age = DateTimeOffset.Now - (t.SubmittedAt ?? DateTimeOffset.Now);
+        var stall = TimeSpan.FromMinutes(t.Kind == "RETRIEVE" ? _opt.RetrievalStallMinutes : _opt.CopyStallMinutes);
+        var statuses = histories.Select(h => (h.Status ?? "").ToUpperInvariant()).ToList();
+
+        if (missing)
+        {
+            if (age > stall)
+                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, "MIM job history not found.", ct);
+            return;
+        }
+
+        if (statuses.All(s => s == "FINISHED"))
+        {
+            var series = histories.Where(h => h.Series is not null).SelectMany(h => h.Series!).ToList();
+            if (t.Kind == "RETRIEVE")
+            {
+                await _repo.SaveRetrievedSeriesAsync(t.TransferId, series.Select(ToSeriesRecord).Where(s => s.SeriesInstanceUid.Length > 0), ct);
+                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+            }
+            else
+            {
+                var expected = t.ExpectedSeriesCount ?? 0;
+                if (series.Count < expected)
+                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", series.Count,
+                        $"MIM finished but matched only {series.Count} of {expected} series in the staging list.", ct);
+                else
+                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+            }
+            return;
+        }
+
+        if (statuses.Any(s => MimFailed.Contains(s)) && statuses.All(s => s == "FINISHED" || MimFailed.Contains(s)))
+        {
+            var reason = string.Join(" | ", histories.Where(h => MimFailed.Contains(h.Status ?? ""))
+                .Select(h => $"{h.Status}: {h.FailureReason}"));
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, string.Join(",", statuses.Distinct()),
+                histories.Sum(h => h.Series?.Count ?? 0), reason, ct);
+            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", reason, ct);
+            return;
+        }
+
+        if (age > stall)
+        {
+            var reason = $"Still {string.Join(",", statuses.Distinct())} after {(int)age.TotalMinutes} min. " +
+                         "The MIM job may still be running; verify in MIM before resubmitting.";
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, string.Join(",", statuses.Distinct()), null, reason, ct);
+            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_STALLED", reason, ct);
+        }
+        else
+        {
+            await _repo.MarkCheckedAsync(t.TransferId, string.Join(",", statuses.Distinct()), ct);
+        }
+    }
+
+    private static SeriesRecord ToSeriesRecord(Dictionary<string, JsonElement> d)
+    {
+        string? G(string k) => SeriesFields.Get(d, k);
+        var studyDateTime = G("StudyDateTime");
+        return new SeriesRecord
+        {
+            SeriesInstanceUid = MimAssistantClient.Truncate(G("SeriesInstanceUID"), 128),
+            StudyInstanceUid = NullIfEmpty(MimAssistantClient.Truncate(G("StudyInstanceUID"), 128)),
+            StudyDate = MimTime.DatePart(studyDateTime) ?? ParseDicomDate(G("StudyDate")),
+            StudyDateTime = NullIfEmpty(MimAssistantClient.Truncate(studyDateTime, 40)),
+            Modality = NullIfEmpty(MimAssistantClient.Truncate(G("Modality"), 16)),
+            StudyDescription = NullIfEmpty(MimAssistantClient.Truncate(G("StudyDescription"), 256)),
+            SeriesDescription = NullIfEmpty(MimAssistantClient.Truncate(G("SeriesDescription"), 256)),
+            PatientId = NullIfEmpty(MimAssistantClient.Truncate(G("PatientID"), 64)),
+        };
+    }
+
+    private static string? NullIfEmpty(string s) => string.IsNullOrWhiteSpace(s) ? null : s;
+
+    private static DateTime? ParseDicomDate(string? s) =>
+        s is { Length: 8 } && DateTime.TryParseExact(s, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var d) ? d : null;
+
+    // 3 ----------------------------------------------------------------------------------------
+    /// <summary>
+    /// Pass 3: settles UNKNOWN transfers (sent, outcome uncertain). Queries MIM's recent activity once for all statuses,
+    /// starting 2 minutes before the oldest submission, keeping jobs whose rule name starts with "MIM Assistant API Rule
+    /// Transfer". For each transfer: adopt matching MIM job(s) (SUBMITTED, audited RECONCILED); otherwise do nothing until the
+    /// transfer is older than ReconcileGraceMinutes; then, if a possible match exists (possible &gt; 0), hold and FAIL only after the
+    /// stall limit; if nothing fits, requeue for resubmission while Attempts is below MaxSubmitAttempts, else FAIL.
+    /// If MIM cannot be queried the whole pass is deferred.
+    /// </summary>
+    /// <param name="ct">Cancels the database and MIM calls.</param>
+    internal async Task ReconcileUnknownAsync(CancellationToken ct)
+    {
+        var unknown = await _repo.GetTransfersByStatusAsync(TransferStatus.Unknown, ct);
+        if (unknown.Count == 0) return;
+
+        var since = unknown.Min(t => t.SubmittedAt ?? DateTimeOffset.Now).AddMinutes(-2);
+        var recent = new Dictionary<string, MimJobHistory>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var status in AllMimStatuses)
+                foreach (var h in await _mim.GetRecentActivityAsync(status, since, ct))
+                    if (h.JobId is not null && (h.RuleName ?? "").StartsWith(ApiRulePrefix, StringComparison.OrdinalIgnoreCase))
+                        recent.TryAdd(h.JobId, h);
+        }
+        catch (Exception ex) when (IsTransient(ex, ct))
+        {
+            _log.LogWarning(ex, "Could not query recent activity; reconciliation deferred.");
+            return;
+        }
+
+        foreach (var t in unknown)
+            await IsolateAsync($"Reconciling transfer {t.TransferId}", () => ReconcileOneAsync(t, recent, unknown, ct), ct);
+    }
+
+    private async Task ReconcileOneAsync(TransferRecord t, Dictionary<string, MimJobHistory> recent, IReadOnlyList<TransferRecord> unknown, CancellationToken ct)
+    {
+        var (matches, possible) = await FindMatchingMimJobsAsync(t, recent.Values, unknown, ct);
+        if (matches.Count > 0)
+        {
+            var ids = matches.Select(m => m.JobId!).ToList();
+            foreach (var id in ids) recent.Remove(id);
+            if (await MarkSubmittedOrFlagConflictAsync(t, ids, ct))
+                await _repo.AuditAsync(t.JobId, t.TransferId, "RECONCILED",
+                    $"Adopted MIM job(s) {string.Join(", ", ids)} after an uncertain submission.", ct);
+            return;
+        }
+
+        var age = DateTimeOffset.Now - (t.SubmittedAt ?? DateTimeOffset.Now);
+        if (age < TimeSpan.FromMinutes(_opt.ReconcileGraceMinutes)) return;
+
+        if (possible > 0)
+        {
+            // A MIM job that could be ours exists but cannot be attributed yet (no series listed, or several
+            // UNKNOWN transfers fit it). Resubmitting could duplicate it, so wait; give up to manual review
+            // after the stall limit.
+            var stall = TimeSpan.FromMinutes(t.Kind == "RETRIEVE" ? _opt.RetrievalStallMinutes : _opt.CopyStallMinutes);
+            if (age > stall)
+            {
+                var why = $"{possible} unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.";
+                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, why, ct);
+                await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", why, ct);
+            }
+            return;
+        }
+
+        if (t.Attempts < _opt.MaxSubmitAttempts)
+        {
+            await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now, "No MIM job found after an uncertain submission; resubmitting.", ct);
+            await _repo.AuditAsync(t.JobId, t.TransferId, "RESUBMIT", $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct);
+        }
+        else
+        {
+            var reason = $"Submission outcome unknown after {t.Attempts} attempts; no matching MIM job found. Check the MIM Assistant service log.";
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, reason, ct);
+            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", reason, ct);
+        }
+    }
+
+    /// <summary>
+    /// Returns the MIM jobs that are provably this transfer's: every listed series fits the transfer
+    /// (retrieve: patient, source AE, modality and study date inside the window; copy: UIDs are a subset of
+    /// the expected UIDs), and no other UNKNOWN transfer fits the same job. One submission can produce several
+    /// MIM jobs, so all of them are returned; if any fitting job is contested, none are. <c>possible</c> counts
+    /// jobs that might be ours but cannot be attributed yet (still active with no series listed). A finished or
+    /// failed job with no series is not counted: it moved nothing, so it must not block a resubmission.
+    /// </summary>
+    private async Task<(List<MimJobHistory> Matches, int Possible)> FindMatchingMimJobsAsync(
+        TransferRecord t, IEnumerable<MimJobHistory> candidates, IReadOnlyList<TransferRecord> allUnknown, CancellationToken ct)
+    {
+        var job = await JobAsync(t.JobId, ct);
+        if (job is null) return (new List<MimJobHistory>(), 0);
+        var earliest = (t.SubmittedAt ?? DateTimeOffset.Now).AddMinutes(-5); // tolerate SQL/MIM clock skew
+
+        var expected = new Dictionary<long, HashSet<string>>();
+        async Task<HashSet<string>> ExpectedAsync(TransferRecord x)
+        {
+            if (!expected.TryGetValue(x.TransferId, out var set))
+                expected[x.TransferId] = set = (await _repo.GetExpectedCopyUidsAsync(x.TransferId, ct)).ToHashSet(StringComparer.Ordinal);
+            return set;
+        }
+
+        async Task<bool?> FitsAsync(TransferRecord x, MimJobHistory h)   // true = fits, false = no, null = undecidable
+        {
+            var series = h.Series ?? new();
+            if (x.Kind == "RETRIEVE")
+            {
+                if (!string.Equals(h.PatientId?.Trim(), x.Mrn, StringComparison.OrdinalIgnoreCase)) return false;
+                var xJob = await JobAsync(x.JobId, ct);
+                var sourceAe = xJob is null ? null : JsonSerializer.Deserialize<DataLocation>(xJob.SourceLocationJson, MimJson.Options)?.AeTitle;
+                if (sourceAe is null || !string.Equals(h.SourceIdentifier?.AeTitle, sourceAe, StringComparison.OrdinalIgnoreCase)) return false;
+                if (series.Count == 0) return null;
+                return series.All(s =>
+                {
+                    var d = MimTime.DatePart(SeriesFields.Get(s, "StudyDateTime"));
+                    return d is not null && d >= x.WindowStart && d <= x.WindowEnd &&
+                           string.Equals(SeriesFields.Get(s, "Modality"), x.Modality, StringComparison.OrdinalIgnoreCase);
+                });
+            }
+            var exp = await ExpectedAsync(x);
+            if (exp.Count == 0) return false;
+            if (series.Count == 0) return null;
+            var uids = series.Select(s => SeriesFields.Get(s, "SeriesInstanceUID")).Where(u => u is not null).ToList();
+            return uids.Count > 0 && uids.All(u => exp.Contains(u!));
+        }
+
+        var fits = new List<MimJobHistory>();
+        int possible = 0;
+        foreach (var h in candidates)
+        {
+            if (!MimTime.TryParse(h.ReceivedTime, out var received) || received < earliest) continue;
+            if (await _repo.IsMimJobIdKnownAsync(h.JobId!, ct)) continue;
+            var f = await FitsAsync(t, h);
+            if (f == true) fits.Add(h);
+            else if (f is null && !IsTerminalMimStatus(h.Status)) possible++;
+        }
+
+        if (fits.Count == 0) return (fits, possible);
+
+        // Refuse if another UNKNOWN transfer of the same kind would also accept any of these jobs (e.g. adjacent windows).
+        foreach (var fit in fits)
+            foreach (var other in allUnknown)
+                if (other.TransferId != t.TransferId && other.Kind == t.Kind && await FitsAsync(other, fit) == true)
+                    return (new List<MimJobHistory>(), possible + fits.Count);
+
+        return (fits, 0);
+    }
+
+    private static bool IsTerminalMimStatus(string? status) =>
+        string.Equals(status, "FINISHED", StringComparison.OrdinalIgnoreCase) || MimFailed.Contains(status ?? "");
+
+    // 4 & 6 ------------------------------------------------------------------------------------
+    /// <summary>
+    /// Passes 4 and 6: submits due PENDING transfers of one kind in job then transfer order (at most 200 are read per pass), while free slots
+    /// remain (<paramref name="globalLimit"/> minus transfers already active). Retrievals also respect each job's --max-concurrent.
+    /// Before each POST the engine lock is re-checked and the transfer is claimed with a compare-and-swap; the first claim moves
+    /// a VALIDATED job to RUNNING. Outcomes: Accepted, SUBMITTED (a job ID already tracked by another transfer FAILS it);
+    /// NoSeries, a retrieval ends NO_SERIES, a copy is requeued after CopyNoSeriesRetryMinutes until MaxSubmitAttempts and then
+    /// FAILED; Rejected, FAILED; Uncertain, left UNKNOWN for reconciliation; NotSent (token or throttling problem), the transfer
+    /// is put back without using an attempt and both submit passes pause for 5 minutes. Does nothing while paused.
+    /// </summary>
+    /// <param name="kind">The transfer kind to submit: "RETRIEVE" (VNA to staging) or "COPY" (staging list to destination).</param>
+    /// <param name="globalLimit">Most transfers of this kind allowed to be active at once (MaxConcurrentRetrievals or MaxConcurrentCopies).</param>
+    /// <param name="ct">Cancels the database calls. The POST to MIM is deliberately not cancelled by shutdown (an interrupted POST would leave its outcome unknown); the HTTP timeout still bounds it.</param>
+    internal async Task SubmitPendingAsync(string kind, int globalLimit, CancellationToken ct)
+    {
+        if (DateTimeOffset.Now < _submitPausedUntil) return;
+        int slots = globalLimit - await _repo.CountActiveTransfersAsync(kind, ct);
+        if (slots <= 0) return;
+
+        var perJob = await _repo.CountActiveTransfersByJobAsync(kind, ct);
+        foreach (var t in await _repo.GetDuePendingTransfersAsync(kind, 200, ct))
+        {
+            if (slots <= 0) break;
+            var job = await JobAsync(t.JobId, ct);
+            if (job is null) continue;
+
+            int jobActive = perJob.TryGetValue(t.JobId, out var n) ? n : 0;
+            if (kind == "RETRIEVE" && job.MaxConcurrent is int mc && jobActive >= mc) continue;
+
+            // The lock is checked at the start of each tick, but a pass can run for minutes. Re-check it before every
+            // POST so an instance that lost its lock session mid-pass stops submitting at once.
+            if (!await _guard.EnsureHeldAsync(ct))
+            {
+                _log.LogWarning("Engine lock lost during the {Kind} submit pass; stopping the pass.", kind);
+                return;
+            }
+
+            // Compare-and-swap claim: if another instance (or a cancel) got here first, do not POST.
+            var claim = await _repo.BeginSubmitAsync(t.TransferId, ct);
+            if (claim is null)
+            {
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer PENDING when claimed; skipped.", t.JobId, t.TransferId);
+                continue;
+            }
+            t.ClaimToken = claim;
+            if (job.Status == JobStatus.Validated)
+            {
+                await _repo.SetJobRunningAsync(job.JobId, ct);
+                job.Status = JobStatus.Running;
+            }
+
+            // Not cancelled by service shutdown: an interrupted POST leaves MIM's outcome unknown (and the row in
+            // reconciliation). The HTTP timeout still bounds it; the host shutdown timeout allows for it.
+            var result = await _mim.TransferAsync(t.PayloadJson, CancellationToken.None);
+            int attempt = t.Attempts + 1;
+
+            if (result.Outcome == TransferOutcome.NotSent)
+            {
+                // Circuit breaker: an auth/token/throttling problem affects every transfer. Put this one back without
+                // consuming an attempt and pause both submit passes.
+                _submitPausedUntil = DateTimeOffset.Now + SubmitPause;
+                await _repo.RevertSubmitAsync(t.TransferId, t.ClaimToken, _submitPausedUntil, $"{result.ErrorCode}: {result.Message}", ct);
+                _log.LogError("MIM submissions paused: {Code} {Message}. For token errors, check the MIM Assistant token (protect-token).",
+                    result.ErrorCode, result.Message);
+                return;
+            }
+
+            switch (result.Outcome)
+            {
+                case TransferOutcome.Accepted:
+                    if (!await MarkSubmittedOrFlagConflictAsync(t, result.JobIds, ct)) break;
+                    slots--;
+                    perJob[t.JobId] = jobActive + 1;
+                    _log.LogInformation("Job {JobId}: {Kind} transfer {TransferId} accepted as MIM job {MimJobId}.",
+                        t.JobId, kind, t.TransferId, result.JobIds[0]);
+                    break;
+
+                case TransferOutcome.NoSeries when kind == "RETRIEVE":
+                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.NoSeries, null, 0, result.Message, ct);
+                    break;
+
+                case TransferOutcome.NoSeries:
+                    // The staging list may still be indexing series that just arrived from the VNA.
+                    if (attempt < _opt.MaxSubmitAttempts)
+                        await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now.AddMinutes(_opt.CopyNoSeriesRetryMinutes),
+                            "Series not yet found in the staging list; retrying.", ct);
+                    else
+                        await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, 0,
+                            "Selected series were not found in the staging list.", ct);
+                    break;
+
+                case TransferOutcome.Rejected:
+                    var reason = $"{result.ErrorCode}: {result.Message}";
+                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, reason, ct);
+                    await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_REJECTED", reason, ct);
+                    break;
+
+                default: // Uncertain: row stays UNKNOWN and is reconciled; never resent immediately.
+                    slots--;
+                    perJob[t.JobId] = jobActive + 1;
+                    await _repo.AuditAsync(t.JobId, t.TransferId, "SUBMIT_UNCERTAIN", $"{result.ErrorCode}: {result.Message}", ct);
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} outcome uncertain ({Code}); will reconcile.",
+                        t.JobId, t.TransferId, result.ErrorCode);
+                    break;
+            }
+        }
+    }
+
+    // 5 ----------------------------------------------------------------------------------------
+    private async Task RunSelectionAsync(CancellationToken ct)
+    {
+        foreach (var req in await _repo.GetRequestsReadyForSelectionAsync(ct))
+            await IsolateAsync($"Selection for request {req.RequestPk}", () => SelectOneAsync(req, ct), ct);
+    }
+
+    private async Task SelectOneAsync(RequestRecord req, CancellationToken ct)
+    {
+        var job = await JobAsync(req.JobId, ct);
+        if (job is null) return;
+
+        var states = await _repo.GetRetrievalStatesForRequestAsync(req.RequestPk, ct);
+        var failed = states.Where(s => s.Status == TransferStatus.Failed).ToList();
+        if (failed.Count > 0)
+        {
+            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
+                "VNA retrieval failed: " + string.Join(" | ", failed.Select(f => f.FailureReason)), ct);
+            return;
+        }
+        if (states.Any(s => s.Status == TransferStatus.Cancelled))
+        {
+            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Cancelled, "Retrieval cancelled.", ct);
+            return;
+        }
+
+        var series = await _repo.GetSeriesForRequestAsync(req.RequestPk, ct);
+        var outcome = SelectionEngine.Select(req, job, series);
+
+        var newCopies = new List<NewCopy>();
+        var queued = await _repo.GetQueuedCopyUidsAsync(req.JobId, ct);
+        if (outcome.Status == RequestStatus.Copying)
+        {
+            var stagingList = JsonSerializer.Deserialize<DataLocation>(job.StagingListJson, MimJson.Options)!;
+            var destination = JsonSerializer.Deserialize<DataLocation>(job.DestinationJson, MimJson.Options)!;
+            var toCopy = outcome.Decisions.Where(d => d.Selected)
+                .Select(d => d.Series.SeriesInstanceUid)
+                .Where(u => !queued.ContainsKey(u))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var chunk in toCopy.Chunk(Math.Max(1, _opt.MaxSeriesPerCopyRequest)))
+            {
+                var payload = FilterBuilder.ToJson(new TransferRequest
+                {
+                    SeriesToMove = new SeriesSearchParam
+                    {
+                        SeriesFilter = FilterBuilder.SeriesUids(chunk),
+                        DataLocationIdentifier = stagingList
+                    },
+                    Destination = destination,
+                    Type = job.FinalOperation
+                });
+                newCopies.Add(new NewCopy(chunk, payload));
+            }
+        }
+
+        await _repo.SaveSelectionAsync(req, outcome, newCopies, queued, ct);
+        if (outcome.Status != RequestStatus.Copying)
+            _log.LogInformation("Job {JobId} request {RequestId}: {Status}.", req.JobId, req.RequestId, outcome.Status);
+    }
+
+    // 7 ----------------------------------------------------------------------------------------
+    private async Task CloseRequestsAsync(CancellationToken ct)
+    {
+        foreach (var req in await _repo.GetRequestsByStatusAsync(RequestStatus.Copying, ct))
+            await IsolateAsync($"Closing request {req.RequestPk}", () => CloseRequestAsync(req, ct), ct);
+    }
+
+    private async Task CloseRequestAsync(RequestRecord req, CancellationToken ct)
+    {
+        var copies = await _repo.GetCopyStatesForRequestAsync(req.RequestPk, ct);
+        if (copies.Any(c => !TransferStatus.Terminal.Contains(c.Status))) return;
+
+        var bad = copies.Where(c => c.Status != TransferStatus.Finished).ToList();
+        if (bad.Count == 0)
+            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Completed, req.Message, ct);
+        else
+            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
+                $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ", bad.Select(b => b.FailureReason).Distinct()), ct);
+    }
+
+    // 8 ----------------------------------------------------------------------------------------
+    private async Task CloseJobsAsync(CancellationToken ct)
+    {
+        foreach (var job in await _repo.GetJobsByStatusAsync(new[] { JobStatus.Validated, JobStatus.Running }, ct))
+        {
+            if (await _repo.CountOpenRequestsAsync(job.JobId, ct) > 0) continue;
+            if (await _repo.CountActiveTransfersForJobAsync(job.JobId, ct) > 0) continue;
+
+            var counts = await _repo.GetRequestStatusCountsAsync(job.JobId, ct);
+            bool issues = counts.ContainsKey(RequestStatus.Failed) || counts.ContainsKey(RequestStatus.Review);
+            var status = issues ? JobStatus.CompletedWithIssues : JobStatus.Completed;
+            await _repo.CompleteJobAsync(job.JobId, status, ct);
+            await _repo.AuditAsync(job.JobId, null, "JOB_" + status,
+                string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}")), ct);
+            _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
+        }
+
+        foreach (var job in await _repo.GetJobsNeedingResultsAsync(ct))
+            await IsolateAsync($"Writing results for job {job.JobId} (will retry)", () => _writer.WriteAsync(job, ct), ct);
+    }
+}

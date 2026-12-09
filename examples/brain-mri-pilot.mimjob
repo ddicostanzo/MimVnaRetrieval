@@ -1,0 +1,32 @@
+#!MIMJOB v1
+#
+# Example job: brain MRI within +/-15 days of each reference date.
+# Drop the finished file into the Inbox share. Lines starting with "#MIM" are directives;
+# other lines starting with "#" are comments. The CSV data section starts at the header line.
+# The MRNs below are made-up SYNTH values. Replace them with your own.
+#
+# --- Who / why (recorded in the audit trail) -------------------------------------------
+#MIM --job-name=GBM-MRI-Pilot-01
+#MIM --owner=your-username
+#MIM --protocol=IRB-REPLACE-ME
+#MIM --description=Pilot: brain MRI around reference dates
+#
+# --- Where the data goes ---------------------------------------------------------------
+#MIM --destination=Research Data
+#MIM --final-op=COPY
+# --source, --staging-ae and --staging-list default to the server settings
+# (the default VNA source, DICOM receiver and staging list) and are normally omitted.
+#
+# --- What to retrieve ------------------------------------------------------------------
+#MIM --modalities=MR
+#MIM --window-days=15
+#MIM --selection=CLOSEST_STUDY
+#MIM --exclude-series=localizer;3 PLANE LOC;Screen Save;PACS nomination form;Study acquired outside hospital
+#MIM --on-row-error=reject
+#
+# --- Data ------------------------------------------------------------------------------
+# reference_date is yyyy-MM-dd. Keep MRNs as text (leading zeros are preserved).
+request_id,mrn,reference_date,study_description_contains,comment
+P01-01,SYNTH0001,2022-01-18,BRAIN,baseline
+P01-02,SYNTH0001,2025-04-01,BRAIN,follow-up 1
+P02-01,SYNTH0002,2026-07-11,,baseline

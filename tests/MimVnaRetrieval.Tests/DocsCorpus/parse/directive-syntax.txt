@@ -1,0 +1,12 @@
+#!MIMJOB v1
+#MIM--window-days=30
+#MIM notadirective
+#MIM --bogus=1
+#MIM --job-name=First
+#MIM --job-name=Second
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+request_id,mrn,reference_date
+#MIM --selection=CLOSEST_STUDY
+R1,SYNTH0001,2025-01-15

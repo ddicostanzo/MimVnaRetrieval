@@ -1,0 +1,7 @@
+#!MIMJOB v1
+#MIM --job-name=Corpus
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+request_id,mrn,mrn,when
+R1,SYNTH0001,SYNTH0001,x

@@ -1,0 +1,20 @@
+#!MIMJOB v1
+#
+# Worked example 3: one patient with several reference dates, closest MR study for each.
+# The MRNs are made-up SYNTH values. Replace them with your own.
+#
+#MIM --job-name=Multi-Reference-Example
+#MIM --owner=your-username
+#MIM --protocol=IRB-REPLACE-ME
+#MIM --description=One patient, three reference dates, closest MR
+#MIM --destination=Temp Patient List
+#MIM --modalities=MR
+#MIM --window-days=15
+#MIM --selection=CLOSEST_STUDY
+#
+# SYNTH0007 has three requests. The first two windows overlap, so the service
+# retrieves them together. Each request still picks its own closest study.
+request_id,mrn,reference_date,study_description_contains,comment
+MR7-baseline,SYNTH0007,2025-01-10,,baseline
+MR7-week2,SYNTH0007,2025-01-24,,two weeks later
+MR7-month8,SYNTH0007,2025-09-02,,follow-up

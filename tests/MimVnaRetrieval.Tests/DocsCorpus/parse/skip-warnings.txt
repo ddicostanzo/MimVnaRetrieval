@@ -1,0 +1,11 @@
+#!MIMJOB v1
+#MIM --job-name=Corpus
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+#MIM --on-row-error=skip
+#MIM --exclude-series=scout #later
+#MIM --max-concurrent=5
+request_id,mrn,reference_date,study_description_contains,comment
+R1,SYNTH0001,2025-01-15,,ok
+R2,not a number!,2025-01-15,,

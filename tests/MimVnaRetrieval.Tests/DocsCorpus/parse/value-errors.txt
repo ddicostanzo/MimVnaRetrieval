@@ -1,0 +1,16 @@
+#!MIMJOB v1
+#MIM --job-name=bad name!
+#MIM --owner={repeat:o:129}
+#MIM --description={repeat:d:513}
+#MIM --protocol={repeat:p:65}
+#MIM --source=Nowhere
+#MIM --destination=Clinical
+#MIM --final-op=SWAP
+#MIM --window-days=-5
+#MIM --modalities=MR;1;TOOLONGCODE
+#MIM --exclude-series={repeat:x:65}
+#MIM --selection=BEST
+#MIM --on-row-error=ignore
+#MIM --max-concurrent=0
+request_id,mrn,reference_date,study_description_contains,comment
+R1,SYNTH0001,2025-01-15,,ok

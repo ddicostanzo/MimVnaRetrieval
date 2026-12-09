@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Fixtures\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Shared with MimVnaRetrieval.Tests: the XML doc coverage rule and the PHI scan. -->
+    <Compile Include="..\MimVnaRetrieval.Tests\XmlDocs\XmlDocCoverage.cs" Link="Shared\XmlDocCoverage.cs" />
+    <Compile Include="..\MimVnaRetrieval.Tests\Docs\PhiScan.cs" Link="Shared\PhiScan.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+    <ProjectReference Include="..\..\tools\DocsBuilder\DocsBuilder.csproj" />
+    <!-- Provides MimVnaRetrieval.xml (copied next to the test dll) and the assembly that SiteBuildTests reflects over. -->
+    <ProjectReference Include="..\..\src\MimVnaRetrieval\MimVnaRetrieval.csproj" />
+  </ItemGroup>
+
+</Project>

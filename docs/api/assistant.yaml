@@ -1,0 +1,1188 @@
+openapi: 3.0.0
+info:
+  title: MIM Assistant® API version 7.4
+  version: MIM® 7.4
+  description: |
+    #### The API for MIM Assistant can:
+      - List the names and IDs of all configured MIM Assistant rules.
+      - List the locations that MIM Assistant can use to send and retrieve DICOM data.
+      - Trigger a run of an event-based rule on specified series in a specified data location.
+      - Trigger an immediate run of a time-based rule.
+      - Copy or move specified DICOM series from one location to another.
+      - Provide current and historical information about jobs, including their status and relevant timestamps.
+
+    #### How to Trigger an Event-Based Rule on Specified DICOM Data:
+      1. Get the UID of the rule you wish to trigger by issuing a `GET` request to `/rules`
+      2. Get the data location by issuing a `GET` request to `/search-sources`
+      3. Construct the DICOM tag filter for the desired DICOM series.
+      4. Issue a `POST` request to `/run` to start the job, including the information from the previous steps into the body of the request. The response to the `POST` request, if successful, will contain a job ID.
+      5. Check status by issuing a `GET` request to the `/job-history` endpoint, including the ID of the job as part of the url (e.g., `GET /job-history/dccdcf81-e6db-45cd-aca4-7eab92d31771`).
+
+    #### How to Move DICOM Data:
+      1. Get the current data location of the data by issuing a `GET` request to `/search-sources`
+      2. Get the data location destination by issuing a `GET` request to `/send-to-destinations`
+      3. Construct the DICOM tag filter for the DICOM series you want to move.
+      4. Issue a `POST` request to `/transfer` to start the job, including the information from the previous steps into the body of the request. The response to the `POST` request, if successful, will contain a job ID
+      5. Check status by issuing a `GET` request to the `/job-history` endpoint, including the ID of the job as part of the url (e.g., `GET /job-history/dccdcf81-e6db-45cd-aca4-7eab92d31771`).
+
+    #### How to Trigger a Time-Based Rule (Note: This rule will trigger immediately):
+      1. Get the UID of the rule you wish to trigger by issuing a `GET` request to `/rules`
+      2. Issue a `POST` request to `/run` to start the job. The body of the `POST` request only requires the `ruleId` field. The response to the `POST` request, if successful, will contain a job ID.
+      3. Check status by issuing a `GET` request to the `/job-history` endpoint, including the ID of the job as part of the url (e.g., `GET /job-history/dccdcf81-e6db-45cd-aca4-7eab92d31771`). 
+
+    #### Ports:
+      By default, clients can access the MIM Assistant API at port `17443`
+
+      To change the port:
+      1. Right-click the gear icon in the upper-right corner of MIM.
+      2. Select **Open Advanced Preference Editor**.
+      3. Search for "AdminServiceWebApiPrefs"
+      4. Select **AdminServiceWebApiPrefs: port**.
+      5. Enter the desired port value at the **Machine** level and click **Apply**
+      5. Restart the MIM Admin service from outside the MIM application.
+  contact:
+    name: Katherine Papcun
+    url: 'https://www.mimsoftware.com'
+    email: kpapcun@mimsoftware.com
+servers:
+  - url: 'https://localhost:17443/mim/api/v1/assistant'
+paths:
+  /send-to-destinations:
+    get:
+      summary: Send To Destinations
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                description: ''
+                uniqueItems: true
+                items:
+                  $ref: '#/components/schemas/DataLocationIdentifier'
+              example:
+                - uniqueId: 97ff2d04-0bc9-4a4e-9365-b1cc4d082118
+                  aeTitle: AE_MIM
+                  networkAddress: 127.0.0.1
+                  port: 4008
+                  type: DCM
+                - serverId: b1b39253-2eca-43d1-9277-56cc49945962
+                  uniqueId: 460a2fe8-a2df-4de4-b1e4-ddf85b54dd64
+                  patientListName: Main Archive
+                  networkAddress: localhost
+                  port: 17192
+                  type: RPL
+                - uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+                  description: Primary Patient List
+                  path: 'C:/MIM_DATA/ARCHIVE'
+                  type: FOLDER
+                - uniqueId: 717d6b59-5c62-4ec4-90a0-90704639dbc3
+                  description: Group of Main Archive MIMpacs list and Primary Patient List
+                  type: GROUP
+                  memberIds:
+                    - serverId: b1b39253-2eca-43d1-9277-56cc49945962
+                      uniqueId: 460a2fe8-a2df-4de4-b1e4-ddf85b54dd64
+                      patientListName: Main Archive
+                      networkAddress: localhost
+                      port: 17192
+                      type: RPL
+                    - uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+                      description: Primary Patient List
+                      path: 'C:/MIM_DATA/ARCHIVE'
+                      type: FOLDER
+      operationId: get-send-to-destinations
+      description: Get all locations that MIM Assistant can send DICOM data to.
+  /search-sources:
+    get:
+      summary: Search Sources
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                description: ''
+                uniqueItems: true
+                items:
+                  $ref: '#/components/schemas/DataLocationIdentifier'
+              example:
+                - uniqueId: 97ff2d04-0bc9-4a4e-9365-b1cc4d082118
+                  aeTitle: MIMDCMQUERY
+                  networkAddress: 127.0.0.1
+                  port: 8177
+                  type: DCM
+                - serverId: b1b39253-2eca-43d1-9277-56cc49945962
+                  uniqueId: 460a2fe8-a2df-4de4-b1e4-ddf85b54dd64
+                  patientListName: Main Archive
+                  networkAddress: localhost
+                  port: 17192
+                  type: RPL
+                - uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+                  description: Primary Patient List
+                  path: 'C:/MIM_DATA/ARCHIVE'
+                  type: FOLDER
+      operationId: get-search-sources
+      description: Get all locations that MIM Assistant can query for DICOM data.
+  '/job-history/{job-id}':
+    get:
+      summary: Job History
+      tags: []
+      operationId: get-job-history
+      description: Get the details of a specific job based on its job ID.
+      parameters: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobHistory'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+        '404':
+          description: Not Found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotFoundError'
+              example: {}
+    parameters:
+      - schema:
+          type: string
+          format: uuid
+        name: job-id
+        in: path
+        required: true
+        description: The job's unique ID.
+  '/recent-activity/{status}':
+    get:
+      summary: Recent Activity
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecentActivity'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+      operationId: get-recent-activity
+      description: Get all job history from MIM Assistant.
+      parameters:
+        - schema:
+            $ref: '#/components/schemas/Timestamp'
+          in: query
+          name: updated-since
+          description: Only jobs updated since the provided timestamp will be returned.
+    parameters:
+      - schema:
+          $ref: '#/components/schemas/JobStatus'
+        name: status
+        in: path
+        description: Only jobs with the desired status will be returned.
+        required: true
+  /transfer:
+    post:
+      summary: Transfer
+      operationId: post-transfer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageFeedback'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+      description: Move or copy series from one location to another without creating an explicit rule.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                seriesToMove:
+                  $ref: '#/components/schemas/SeriesSearchParam'
+                destination:
+                  $ref: '#/components/schemas/DataLocationIdentifier'
+                type:
+                  type: string
+                  enum:
+                    - MOVE
+                    - COPY
+                  description: |
+                    The desired operation, either copy or move.
+                      * `MOVE` - Copies the selected series to the specified location, then deletes the series from the original loction.  Deletion is only performed if copying was successful.
+                      * `COPY` - Copies the selected series to the specified location.
+              required:
+                - seriesToMove
+                - destination
+                - type
+  /run:
+    post:
+      summary: Run
+      operationId: post-run
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageFeedback'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+        '500':
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+      description: Start a MIM Assistant job.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleRunInput'
+        description: The input to MIM Assistant that determines which rule to run on which patients.
+  /rules:
+    get:
+      summary: Get Rules
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AssistantRule'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebApiErrorMessage'
+      operationId: get-rules
+      parameters:
+        - in: query
+          schema:
+            type: string
+            enum:
+              - ALL
+              - EVENT
+              - MESSAGE
+              - FILE
+              - TIME
+          name: type
+          description: |
+            The type of rule to be included in the results.  Valid values include:
+              * `ALL` - Indicates that all rules should be included.
+              * `EVENT` - Indicates that only event-based rules should be included.
+              * `MESSAGE` - Indicates that only message-based rules should be included.
+              * `FILE` - Indicates that only file-based rules should be included.
+              * `TIME` - Indicates that only time-based rules should be included.
+      description: Get all configured rules.
+  '/retry/{job-id}':
+    post:
+      summary: Retry Job
+      operationId: post-retry
+      responses:
+        '200':
+          description: OK
+        '201':
+          description: Created
+        '404':
+          description: Job ID Not Found
+        '500':
+          description: Unable to retry due to an error on the server. Check the server logs for more details.
+      description: Rerun a job previously performed by MIM Assistant.
+    parameters:
+      - schema:
+          type: string
+          format: uuid
+        name: job-id
+        in: path
+        required: true
+        description: The ID of the job to be retried.
+  /flags:
+    get:
+      summary: API Capability Flags
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                description: ''
+                uniqueItems: true
+                items:
+                  type: string
+      operationId: get-flags
+      description: Get all flags that represent changes to the MIM Assistant web API.
+  /queues:
+    get:
+      summary: Get Configured Queues
+      tags: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                description: ''
+                uniqueItems: true
+                items:
+                  $ref: '#/components/schemas/AssistantQueue'
+              example:
+                - id: e7834887-5fbc-49c2-9240-85e466ee0de0
+                  name: Non-Workflow
+                  workerCount: 3
+                - id: a7b58f47-2fb2-4715-ab00-f80f372cdee2
+                  name: Workflow
+                  workerCount: 1
+      operationId: get-queues
+      description: Retrieves an unordered list of the configured queues.
+    parameters: []
+  /prioritize-jobs:
+    post:
+      summary: Manually Prioritize Jobs
+      operationId: post-prioritize-jobs
+      responses:
+        '200':
+          description: OK
+      description: |-
+        This action manually prioritizes any number of jobs, bringing them to the front of the queue. 
+
+        Manually prioritized jobs are processed before any jobs that have not been manually prioritized.  If multiple jobs are manually prioritized, they will be processed in insertion order.
+
+        If the specified jobs have already been processed, or if the specified jobs are already manually prioritized, this action will have no effect.
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              description: The unique ids of the jobs to prioritize.  This array should be sorted so that the job you wish to process first is first in the list.
+              items:
+                type: string
+                format: uuid
+            examples:
+              Example 1:
+                value:
+                  - 497f6eca-6276-4993-bfeb-53cbbbba6f08
+    parameters: []
+  /deprioritize-jobs:
+    post:
+      summary: Manually Deprioritize Jobs
+      operationId: post-deprioritize-jobs
+      responses:
+        '200':
+          description: OK
+      description: |-
+        This action manually deprioritizes any number of jobs, putting them back into their normal priority order.  
+
+        Normally, jobs are processed according to their rule priority, with 100 being the highest priority and 1000 the lowest.  If multiple jobs have the same priority, they will be run in the order in which they were received.  
+
+        Manually prioritized jobs are processed before any jobs that have not been manually prioritized. 
+
+        If the jobs specified have already been processed, or if the jobs are not manually prioritized, this action will have no effect.
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: array
+              description: The unique ids of the jobs to deprioritize.
+              items:
+                type: string
+                format: uuid
+            examples:
+              Example 1:
+                value:
+                  - 497f6eca-6276-4993-bfeb-53cbbbba6f08
+    parameters: []
+  /update-rule-priorities:
+    post:
+      summary: Update Rule Priorities
+      operationId: post-update-rule-priority
+      responses:
+        '200':
+          description: OK
+      description: |-
+        This action modifies the relative priority of configured Assistant Rules.
+
+        Jobs are processed according to their rule priority.  If multiple jobs have the same priority, they will be run in the order in which they were received.  
+
+        Job priorities are typically considered on a scale from 100 - 1000, with 100 being highest priority and 1000 the lowest.  The default priority is 500.  
+        
+        Rule priorities should be a multiple of 100 by convention, though this is not required.
+
+        If an invalid rule id is provided, the entire request will fail.
+
+        Jobs that are currently queued will not be affected by a change in priority.  To have the change apply to currently queued jobs, you must restart the Assistant.
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+            examples:
+              Set rule ..558c1 to lower priority than ...54fc4:
+                value:
+                  a741e85a-c58f-4b6a-a85c-99235bd54fc4: 400
+                  e9f9c664-c5e3-4fc5-9cf6-daa3b9e558c1: 600
+        description: ''
+    parameters: []
+  /api:
+    get:
+      summary: ReDoc Webpage Specification
+      responses:
+        '200':
+          description: The ReDoc webpage of this API specification.
+  /api-yaml:
+    get:
+      summary: YAML Specification
+      responses:
+        '200':
+          description: This API specification in its original yaml format.
+components:
+  schemas:
+    DataLocationIdentifier:
+      title: DataLocationIdentifier
+      type: object
+      example:
+        uniqueId: 97ff2d04-0bc9-4a4e-9365-b1cc4d082118
+        aeTitle: AE_MIM
+        networkAddress: 127.0.0.1
+        port: 104
+        type: DCM
+      description: A location from which MIM Assistant can send and/or retrieve patient data.
+      properties:
+        uniqueId:
+          type: string
+          format: uuid
+          description: A unique identifier used to reference the data location.
+        type:
+          type: string
+          enum:
+            - FOLDER
+            - RPL
+            - DCM
+            - CLOUD
+            - GROUP
+          description: |
+            The type of the data location.  The following types are supported:
+             * `FOLDER` - A simple folder, which is indexed by the MIM application.  Referred to as "Alternate Patient Lists" in the MIM UI.
+             * `RPL` - A MIMpacs Patient List.  The server hosting this list may be running in either "MIMpacs Storage Server" or "Remote Patient List Server" mode.
+             * `DCM` - A DICOM SCP or SCU node. Referred to as "DICOM Locations" in the MIM UI.
+             * `CLOUD` - A MIMcloud® Group.
+             * `GROUP` - A group of several other data locations, which may be of differing types. Referred to as a "Destination Group" in the MIM UI.
+        description:
+          type: string
+          description: A user-friendly description of the data location.
+        path:
+          type: string
+          description: The on-disk folder path of a MIM archive (only provided for FOLDER type).
+        serverId:
+          type: string
+          description: The unique ID of the MIMpacs™ server (only provided for RPL type).
+          format: uuid
+        patientListName:
+          type: string
+          description: The user-visible name of the MIMpacs patient list (only provided for RPL type).
+        networkAddress:
+          type: string
+          description: The hostname of the server (only provided for RPL and DCM types).
+          format: hostname
+        port:
+          type: integer
+          description: The port used to connect to the server (only provided for RPL and DCM types).
+        aeTitle:
+          type: string
+          description: The Application Entity Title (AET) of a DICOM node (only provided for DCM type).
+      required:
+        - uniqueId
+        - type
+    NotFoundError:
+      title: NotFoundError
+      type: object
+      properties:
+        userFriendlyMessage:
+          type: string
+        machineParsableError:
+          type: string
+        resourcesNotFound:
+          type: array
+          items:
+            type: string
+    WebApiErrorMessage:
+      title: WebApiErrorMessage
+      type: object
+      properties:
+        userFriendlyMessage:
+          type: string
+        machineParsableError:
+          type: string
+    RecentActivity:
+      title: RecentActivity
+      type: object
+      example:
+        startTime: '2023-01-24T12:00:00.000-0400'
+        endTime: '2023-01-24T12:00:30.000-0400'
+        jobs:
+          - jobId: 2695c71d-a7fb-4692-9e31-b26a491b863f
+            ruleId: 014321b2-c738-4693-9c36-54bf89979a36
+            ruleName: Test Rule
+            series:
+              - StudyInstanceUID: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4722
+                SeriesInstanceUID: 2.16.840.1.114362.1.11880322.22032951917.528409649.792.5768
+                StudyDescription: Study Description.
+                SeriesDescription: Series Description.
+                StudyDateTime: '2023-03-09T15:07:28.001-0500'
+                SeriesDateTime: '2023-03-09T15:07:28.001-0500'
+                Modality: PT
+                PatientName: DOE^JANE
+                PatientID: 3727DND=K324
+                equalityHash: 54e520dbd67f14489d4f44525f1506d587912e630eb917a113d3d771e25196de
+            patientName: DOE^JANE
+            patientId: 3727DND=K324
+            sourceIdentifier:
+              uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+              description: Primary Patient List
+              path: 'C:/MIM_DATA/ARCHIVE'
+              type: FOLDER
+            destinationIdentifier:
+              uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+              description: Primary Patient List
+              path: 'C:/MIM_DATA/ARCHIVE'
+              type: FOLDER
+            receivedTime: '2023-01-24T11:59:55.000-0400'
+            processedTime: '2023-01-24T11:59:57.000-0400'
+            completedTime: '2023-01-24T12:00:03.000-0400'
+            lastModified: '2023-01-24T12:00:03.000-0400'
+            status: FINISHED
+            priority: 500
+            queueId: a7b58f47-2fb2-4715-ab00-f80f372cdee2
+      description: Details about recent activity that happened on the assistant.
+      properties:
+        startTime:
+          $ref: '#/components/schemas/Timestamp'
+        endTime:
+          $ref: '#/components/schemas/Timestamp'
+        jobs:
+          type: array
+          description: The job histories that were updated during this window of time.
+          items:
+            $ref: '#/components/schemas/JobHistory'
+    Series:
+      title: Series
+      type: object
+      example:
+        StudyInstanceUID: 2.16.840.1.114362.1.11880322.22032951917.528409649.792.5768
+        SeriesInstanceUID: 1.2.840.113619.2.405.3.3775581156.522.1618376303.815
+        SeriesDescription: Series Description.
+        StudyDateTime: '2023-03-09T15:07:28.001-0500'
+        SeriesDateTime: '2023-03-09T15:07:28.001-0500'
+        Modality: CT
+        PatientName: DOE^JANE
+        PatientID: 3727DND=K324
+      description: 'A representation of a DICOM series. Each of the attributes listed here are included if they exist, and any tags used by the specific rule are also included. For example, if the rule filters or searches by the DICOM tag (0008,1090) Manufacturer Model Name, that tag and its value will be included. The values of SeriesDate and SeriesTime are combined into SeriesDateTime, and the values of StudyDate and StudyTime are combined in to StudyDateTime.'
+      properties:
+        StudyInstanceUID:
+          type: string
+          description: The DICOM tag StudyInstanceUID.
+        SeriesInstanceUID:
+          type: string
+          description: The DICOM tag SeriesInstanceUID.
+        StudyDateTime:
+          $ref: '#/components/schemas/Timestamp'
+        SeriesDateTime:
+          $ref: '#/components/schemas/Timestamp'
+        StudyDescription:
+          type: string
+          description: The DICOM tag StudyDescription.
+        SeriesDescription:
+          type: string
+          description: The DICOM tag SeriesDescription.
+        PatientName:
+          type: string
+          description: The DICOM tag PatientName. This will be in the DICOM format (LAST^FIRST^MI).
+        PatientID:
+          type: string
+          description: The DICOM tag PatientID.
+        Modality:
+          type: string
+          description: The DICOM tag Modality.
+        equalityHash:
+          type: string
+          description: A unique hash code generated by MIM based on every SOPInstanceUID associated with the series.
+      required:
+        - SeriesInstanceUID
+    JobHistory:
+      title: JobHistory
+      type: object
+      example:
+        jobId: 2695c71d-a7fb-4692-9e31-b26a491b863f
+        ruleId: 014321b2-c738-4693-9c36-54bf89979a36
+        ruleName: Test Rule
+        series:
+          - StudyInstanceUID: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4722
+            SeriesInstanceUID: 2.16.840.1.114362.1.11880322.22032951917.528409649.792.5768
+            StudyDescription: Study Description.
+            SeriesDescription: Series Description.
+            StudyDateTime: '2023-03-09T15:07:28.001-0500'
+            SeriesDateTime: '2023-03-09T15:07:28.001-0500'
+            Modality: PT
+            PatientName: DOE^JANE
+            PatientID: 3727DND=K324
+            equalityHash: 54e520dbd67f14489d4f44525f1506d587912e630eb917a113d3d771e25196de
+          - StudyInstanceUID: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4722
+            SeriesInstanceUID: 3.16.840.1.114362.1.11880322.22032951917.528409649.792.5768
+            StudyDescription: Study Description 2.
+            SeriesDescription: Series Description 2.
+            StudyDateTime: '2023-03-09T15:07:28.001-0500'
+            SeriesDateTime: '2023-03-09T15:07:28.001-0500'
+            Modality: NM
+            PatientName: DOE^JANE
+            PatientID: 3727DND=K324
+            equalityHash: 64e520dbd67f14489d4f44525f1506d587912e630eb917a113d3d771e25196de
+        queueId: a7b58f47-2fb2-4715-ab00-f80f372cdee2
+        priority: 500
+        patientName: DOE^JANE
+        patientId: 3727DND=K324
+        sourceIdentifier:
+          uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+          description: Primary Patient List
+          path: 'C:/MIM_DATA/ARCHIVE'
+          type: FOLDER
+        destinationIdentifier:
+          uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+          description: Primary Patient List
+          path: 'C:/MIM_DATA/ARCHIVE'
+          type: FOLDER
+        receivedTime: '2021-05-11T18:02:37.686-0400'
+        processedTime: '2021-05-11T18:02:37.746-0400'
+        completedTime: '2021-05-11T18:02:37.751-0400'
+        lastModified: '2021-05-11T18:02:37.751-0400'
+        status: FINISHED
+      description: Details about a single run of a MIM Assistant rule on specific data.
+      x-examples:
+        example-1:
+          jobId: 2695c71d-a7fb-4692-9e31-b26a491b863f
+          ruleId: 014321b2-c738-4693-9c36-54bf89979a36
+          ruleName: Test Rule
+          series:
+            - SeriesInstanceUID: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4722
+              StudyInstanceUID: 2.16.840.1.114362.1.11880322.22032951917.528409649.792.5768
+              SeriesDescription: Series Description.
+              StudyDateTime: '2023-03-09T15:07:28.001-0500'
+              SeriesDateTime: '2023-03-09T15:07:28.001-0500'
+              Modality: CT
+              PatientName: DOE^JANE
+              PatientId: 3727DND=K324
+              equalityHash: 54e520dbd67f14489d4f44525f1506d587912e630eb917a113d3d771e25196de
+          patientName: DOE^JANE
+          patientId: 3727DND=K324
+          sourceIdentifier:
+            uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+            description: Primary Patient List
+            path: 'C:/MIM_DATA/ARCHIVE'
+            type: FOLDER
+          destinationIdentifier:
+            uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+            description: Primary Patient List
+            path: 'C:/MIM_DATA/ARCHIVE'
+            type: FOLDER
+          receivedTime: '2021-05-11T18:02:37.686-0400'
+          manuallyPrioritizedTime: '2021-05-11T18:12:37.746-0400'
+          lastModified: '2021-05-11T18:12:37.746-0400'
+          status:  WAITING
+          priority: 500
+      properties:
+        jobId:
+          type: string
+          format: uuid
+          description: The unique job ID.
+        ruleId:
+          type: string
+          format: uuid
+          description: The unique ID of the rule.
+        ruleName:
+          type: string
+          description: The user-provided name of the rule.
+        priority:
+          type: integer
+          minimum: 100
+          maximum: 1000
+          description: Indicates the priority assigned to this job.  A job inherits its priority from its associated rule.  Jobs with a smaller priority number will be processed before jobs with a larger number .   Jobs with equal priority will be processed in the order in which they were queued.
+        queueId:
+          type: string
+          format: uuid
+          description: The unique id of the queue used to process this job.
+        series:
+          type: array
+          description: The series that were archived and triggered the job to run.
+          items:
+            $ref: '#/components/schemas/Series'
+        patientId:
+          type: string
+          description: 'The ID of the patient associated with the job.   If there are multiple patients, this field may be omitted, or a String indicating that there are multiple patients may be used instead of the actual patient ID.'
+        patientName:
+          type: string
+          description: 'The name of the patient associated with the job, in DICOM format (LASTNAME^FIRSTNAME^MI).  If there are multiple patients, this field may be omitted, or a String indicating that there are multiple patients may be used instead of the actual patient name.'
+        sourceIdentifier:
+          $ref: '#/components/schemas/DataLocationIdentifier'
+        destinationIdentifier:
+          $ref: '#/components/schemas/DataLocationIdentifier'
+        receivedTime:
+          $ref: '#/components/schemas/Timestamp'
+        processedTime:
+          $ref: '#/components/schemas/Timestamp'
+        completedTime:
+          $ref: '#/components/schemas/Timestamp'
+        lastModified:
+          $ref: '#/components/schemas/Timestamp'
+        manuallyPrioritizedTime:
+          $ref: '#/components/schemas/Timestamp'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        failureReason:
+          type: string
+          description: A detailed error message explaining why the job failed.
+        stackTrace:
+          type: string
+          description: A stack trace of the failed job.
+        lastNoOpAction:
+          type: string
+          description: The last action to run with no input.
+        fileList:
+          type: array
+          description: 'The list of files that changed which caused the rule to run, if there were any.'
+          items:
+            type: string
+        previousAttempts:
+          type: array
+          description: 'If this job is a retry of a previous job, the array will contain the UIDs of the previous attempts.'
+          items:
+            type: string
+            format: uuid
+        studyKey:
+          type: string
+          description: 'For Study Archive Event rules only. The study key is the unique DICOM tag used to associate all triggering series. The exact DICOM tag used is configurable, but is typically StudyInstanceUID or PatientID.'
+      required:
+        - jobId
+        - ruleId
+        - priority
+        - queueId
+    JobStatus:
+      type: string
+      title: JobStatus
+      enum:
+        - RETRY_ON_FAIL
+        - STUDY_ARCHIVE_WAIT
+        - WAITING
+        - RUNNING
+        - FINISHED
+        - FAILED
+        - UNKNOWN
+        - SHUTDOWN
+        - CANCELLED
+        - REJECTED
+        - CANT_RETRY
+      description: |
+        The current status of a MIM Assistant Job.
+         * `RETRY_ON_FAIL` - The job encountered an error that forced it to stop running. MIM Assistant will retry the job automatically.
+         * `STUDY_ARCHIVE_WAIT` - MIM Assistant is waiting for additional series in the study to arrive before it runs the rule.
+         * `WAITING` - The job has not yet been started; it is currently queued.
+         * `RUNNING` - MIM Assistant is currently processing the job.
+         * `FINISHED` - The job completed successfully.
+         * `FAILED` - The job encountered an error that forced it to stop running. MIM Assistant is not configured to automatically retry the job.
+         * `UNKNOWN` - The job had the status of "Running" when MIM Assistant was shut down or stopped. The job may or may not have completed.
+         * `CANCELLED` - The user cancelled the job.  It may or may not have executed in full or in part before it was cancelled.
+         * `REJECTED` -  MIM Assistant received a message about specific DICOM data, but did not run the job because the data did not match the initial filters defined in the rule.
+         * `CANT_RETRY` - The job reached the maximum number of allowed retry attempts, or was unable to retry for some other reason.
+      x-tags:
+        - ENUM
+    AssistantRule:
+      description: A representation of a defined list of actions that MIM Assistant can take.
+      type: object
+      example:
+        ruleName: Example Event-based Assistant Rule
+        ruleDescription: This is an example of a simple event-based rule that launches a workflow using its input data.
+        ruleId: a741e85a-c58f-4b6a-a85c-99235bd54fc4
+        triggerType: EVENT
+        queueId: a7b58f47-2fb2-4715-ab00-f80f372cdee2
+        priority: 500
+        actions:
+          - LAUNCH_WORKFLOW
+        initialParams:
+          initialSeries:
+            type: SeriesSearchParam
+            name: Received Series
+        ruleCreator: USER
+      properties:
+        ruleName:
+          type: string
+          description: The name of the rule.
+        ruleDescription:
+          type: string
+          description: A long-form description of what the rule does.
+        ruleId:
+          type: string
+          format: uuid
+          description: The unique ID of the rule.
+        triggerType:
+          type: string
+          enum:
+            - EVENT
+            - MESSAGE
+            - FILE
+            - TIME
+            - CLOUD
+          description: The type of event that the rule reacts to.
+        actions:
+          type: array
+          description: 'An array of all of the actions in the rule, in the order in which they will be executed.'
+          items:
+            type: string
+        initialParams:
+          oneOf:
+            - properties:
+                initialSeries:
+                  $ref: '#/components/schemas/Parameter'
+          type: object
+        ruleCreator:
+          type: string
+          enum:
+            - USER
+            - DATA_MIRRORING
+            - ON_THE_FLY
+          description: |
+            Who or what created the rule.
+              * `USER` - A user manually created the rule
+              * `DATA_MIRRORING` - The rule is a part of automated data mirroring.
+              * `ON_THE_FLY` - The rule was created as part of a request to the `/transfer` endpoint, and is not directly configured in MIM Assistant.
+        queueId:
+          type: string
+          format: uuid
+          description: Indicates the queue on which jobs associated with this rule will run.
+        priority:
+          type: integer
+          minimum: 100
+          maximum: 1000
+          description: Indicates the priority assigned to this rule.  A job inherits its priority from its associated rule.  Jobs with a smaller priority number will be processed before jobs with a larger priority number.   Jobs with equal priority will be processed in the order in which they were queued.
+      required:
+        - ruleName
+        - ruleId
+        - triggerType
+        - ruleCreator
+        - queueId
+        - priority
+    MessageFeedback:
+      title: MessageFeedback
+      type: object
+      description: The response object after initiating a MIM Assistant job.
+      properties:
+        acknowledged:
+          type: boolean
+          description: This will be true if the MIM Assistant was able to receive the message and attempt to run the job.
+        jobIds:
+          type: array
+          uniqueItems: true
+          description: Any job IDs that were created as a result of the message. Callers may send these UIDs to the GET /job-history/ endpoint to get the status of the job.
+          items:
+            type: string
+            format: uuid
+        automatorException:
+          $ref: '#/components/schemas/AssistantError'
+    AssistantError:
+      title: AssistantError
+      type: object
+      description: Details about an error condition encountered while MIM Assistant executed a job.
+      properties:
+        bail:
+          type: boolean
+          description: 'Indicates whether MIM Assistant should continue processing subsequent actions, or exit out of the job.'
+        logMessage:
+          type: string
+          description: 'An untranslated message explaining the error, suitable for logging.'
+        userVisibleMessage:
+          type: string
+          description: A user-friendly description of the error.
+      required:
+        - bail
+        - logMessage
+        - userVisibleMessage
+    SeriesSearchParam:
+      title: SeriesSearchParam
+      type: object
+      description: |-
+        Represents a search to be performed by MIM Assistant.  
+
+        Used to indicate to MIM Assistant which specific DICOM series to process and where to find them.
+      example:
+        dataLocationIdentifier:
+          uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+          description: Primary Patient List
+          path: 'C:/MIM_DATA/ARCHIVE'
+          type: FOLDER
+        seriesFilter:
+          '@type': SeriesFilterGroup
+          condition: AND
+          filters:
+            - '@type': SeriesFilter
+              tag: SeriesInstanceUID
+              operator: IS
+              value: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4724
+      properties:
+        seriesFilter:
+          $ref: '#/components/schemas/SeriesFilterGroup'
+        dataLocationIdentifier:
+          $ref: '#/components/schemas/DataLocationIdentifier'
+      required:
+        - seriesFilter
+        - dataLocationIdentifier
+    SeriesFilterGroup:
+      title: SeriesFilterGroup
+      type: object
+      description: 'Multiple SeriesFilter objects, combined together with a conditional.'
+      properties:
+        '@type':
+          type: string
+          default: SeriesFilterGroup
+          description: Used for deserialization to properly name to type. Should always be "SeriesFilterGroup".
+          enum:
+            - SeriesFilterGroup
+        condition:
+          type: string
+          enum:
+            - NOT
+            - AND
+            - OR
+          description: The logical operator used to combine the component filters.
+        filters:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/SeriesFilterGroup'
+              - $ref: '#/components/schemas/SeriesFilter'
+      required:
+        - '@type'
+        - condition
+        - filters
+      example:
+        '@type': SeriesFilterGroup
+        condition: OR
+        filters:
+          - '@type': SeriesFilter
+            tag: SeriesInstanceUID
+            operator: IS
+            value: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343375.859.4724
+          - '@type': SeriesFilter
+            tag: SeriesInstanceUID
+            operator: IS
+            value: 2.16.840.1.114362.1.6.7.8.171009.11683550691.467343378.232.4734
+    SeriesFilter:
+      title: SeriesFilter
+      type: object
+      properties:
+        '@type':
+          type: string
+          description: Used for deserialization to properly name to type. Should always be "SeriesFilter".
+          enum:
+            - SeriesFilter
+        tag:
+          type: string
+          description: The DICOM tag to be compared against.  This can be specified in a variety of string formats (see examples throughout this document).
+          example: PatientName
+        operator:
+          type: string
+          enum:
+            - IS
+            - IS_NOT
+            - IS_GREATER_THAN
+            - IS_LESS_THAN
+            - IS_GREATER_THAN_OR_EQUAL_TO
+            - IS_LESS_THAN_OR_EQUAL_TO
+            - CONTAINS
+            - DOESNT_CONTAIN
+            - EXISTS
+            - DOESNT_EXIST
+            - REGEX
+            - NOT_REGEX
+          description: |
+            The operation to perform on the DICOM tag value.
+              * `IS` - A simple equality check.
+              * `IS_NOT` - Is not equal to.
+              * `IS_GREATER_THAN` - For numbers, the dicom tag value is larger than the specified value.  For dates, chronoloigcally later than.  For Strings, lexigraphically after.
+              * `IS_LESS_THAN` - For numbers, the dicom tag value is smaller than the specified value.  For dates, chronoloigcally earlier than.  For Strings, lexigraphically before.
+              * `IS_GREATER_THAN_OR_EQUAL_TO` - For numbers, the dicom tag value is larger than or equal to the specified value.  For dates, chronoloigcally later than or equal to.  For Strings, lexigraphically after or equal to.
+              * `IS_LESS_THAN_OR_EQUAL_TO` - For numbers, the dicom tag value is smaller than or equal to the specified value.  For dates, chronoloigcally earlier than or equal to.  For Strings, lexigraphically before or equal to.
+              * `CONTAINS` -  The DICOM tag value contains the exact string (case insensitive).
+              * `DOESNT_CONTAIN` -  The DICOM tag value does not contain the exact string (case insensitive).
+              * `EXISTS` - The DICOM tag is present in the series.
+              * `DOESNT_EXIST` - The DICOM tag is not present in the series.
+              * `REGEX` - The DICOM tag value matches the regular expression (case insensitive).
+              * `NOT_REGEX` - The DICOM tag value does not match the regular expression (case insensitive).
+        value:
+          type: string
+          description: 'A text value to compare against the DICOM tag values of the series. The expected format depends upon the VR of the DICOM tag used, as well as the operator. This field is required with all operators except EXISTS and DOES_NOT_EXIST.'
+          example: Doe^Jane
+      required:
+        - '@type'
+        - tag
+        - operator
+      description: Represents a way to match DICOM data according to specific DICOM tag values.
+      example:
+        '@type': SeriesFilter
+        tag: PatientId
+        operator: IS
+        value: MRN1234
+      x-examples:
+        example-1:
+          '@type': SeriesFilter
+          tag: PatientId
+          operator: IS
+          value: MRN1234
+    RuleRunInput:
+      description: 'Input to running a MIM Assistant rule, including which rule to run and any input parameters.'
+      type: object
+      example:
+        parameters:
+          initialSeries:
+            seriesFilter:
+              '@type': SeriesFilterGroup
+              condition: OR
+              filters:
+                - '@type': SeriesFilter
+                  tag: PatientId
+                  operator: IS
+                  value: ANON55749
+                - '@type': SeriesFilter
+                  tag: PatientId
+                  operator: IS
+                  value: ANON55850
+            dataLocationIdentifier:
+              uniqueId: deeef592-bbe0-49c8-93cd-28f08ccefccb
+              description: Primary Patient List
+              path: /Library/Application Support/MIM/DATA/ARCHIVE
+              type: FOLDER
+        ruleId: e9f9c664-c5e3-4fc5-9cf6-daa3b9e558c1
+      properties:
+        parameters:
+          type: object
+          properties:
+            initialSeries:
+              $ref: '#/components/schemas/SeriesSearchParam'
+        ruleId:
+          type: string
+          format: uuid
+      required:
+        - parameters
+        - ruleId
+    Parameter:
+      title: Parameter
+      type: object
+      properties:
+        type:
+          type: string
+          description: The type of JSON object expected.
+          example: SeriesSearchParam
+        name:
+          type: string
+          description: A description of the parameter.
+      required:
+        - type
+        - name
+    Timestamp:
+      type: string
+      description: 'A timestamp represented in "yyyy-MM-dd''T''HH:mm:ss.SSSZ" format.'
+      example: '2021-05-11T18:02:37.751-0400'
+      format: date-time
+    AssistantQueue:
+      title: AssistantQueue
+      x-stoplight:
+        id: s9gpx4l5li99f
+      type: object
+      description: |
+        Represents a collection of jobs to be completed in a specific order.
+
+        The Assistant will have 2 queues:  the "Workflow" queue for jobs which launch a MIM workflow, and the "Non-Workflow" queue for other jobs which do not launch a workflow directly.  The non-workflow jobs may include, but are not limited to, data management jobs such as copying series or interacting with MIMcloud.
+
+        Each job is assigned to exactly one of the queues, based on the actions used in the corresponding rule.  
+
+        Each queue operates independently. This means that jobs from both queues may be running simultaneously, or that one queue may be idle while the other has a large queue of work.
+      x-examples:
+        Non-Workflow:
+          id: e7834887-5fbc-49c2-9240-85e466ee0de0
+          name: Non-Workflow
+          workerCount: 3
+        Workflow:
+          id: a7b58f47-2fb2-4715-ab00-f80f372cdee2
+          name: Workflow
+          workerCount: 1
+      additionalProperties: false
+      properties:
+        queueId:
+          type: string
+          format: uuid
+          description: A unique identifier for the queue. This is used by most API methods when referring to the queue.
+        name:
+          type: string
+          description: A name for the queue.
+        workerCount:
+          type: integer
+          minimum: 0
+          description: 'The number of simultaneous tasks which may be run from this queue. By default, the workflow queue will have 1 worker, and the non-workflow queue will have 3 workers, but the number of workers for each queue is configurable within the MIM Assistant.'
+  securitySchemes:
+    BearerToken:
+      type: http
+      scheme: bearer
+      description: |
+        #### About Bearer Tokens
+          MIM Assistant uses JSON Web Tokens ([JWT](https://jwt.io/)) for authorization. The tokens are electronically signed with an RSA keypair, which is stored encrypted on the MIM Assistant server.
+
+          Bearer tokens identify a unique entity (user or machine), and should be treated with the same level of care you would give a password. A compromised token may allow unauthorized access to confidential health information stored in MIM Assistant.
+
+        #### Obtaining a Bearer Token
+          * Open MIM and log in to the MIM Assistant server.  
+          * Click the gear button in the upper-right corner of the screen and choose Web Token Generator from the menu. The Web Token Generator will appear.
+          * In the new dialog that appears, fill in the fields. 
+            * **Name** is used for tracking and logging purposes.
+            * **Duration** must be at least 1 day.
+            * Be sure to select the **assistant** checkbox.
+          * Click **OK**. The newly-generated token is placed on your system clipboard.
+security:
+  - BearerToken: []

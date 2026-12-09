@@ -1,0 +1,15 @@
+#!MIMJOB v1
+#MIM --job-name=Corpus
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+request_id,mrn,reference_date,study_description_contains,comment
+R1,SYNTH0001,2025-01-15,,first row is fine
+R1,SYNTH0002,2025-01-15,,same request_id again
+bad id,SYNTH0003,2025-01-15,,
+R3,9.07953E+08,3/12/2025,,
+R4,SYNTH0004,2999-01-01,,
+R5,SYNTH0005,0225-03-12,,
+R6,SYNTH0006,2025-01-15,{repeat:s:129},{repeat:c:257}
+R7,SYNTH0007
+R8,"SYNTH0008,2025-01-15,,

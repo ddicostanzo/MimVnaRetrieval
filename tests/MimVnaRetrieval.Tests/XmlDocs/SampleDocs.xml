@@ -1,0 +1,145 @@
+<?xml version="1.0"?>
+<!-- Hand-written fixture for the XML-doc checker tests; mirrors the layout of compiler output.
+     What is deliberately MISSING here is part of each rule test (see XmlDocCoverageRuleTests). -->
+<doc>
+    <assembly>
+        <name>MimVnaRetrieval.Tests</name>
+    </assembly>
+    <members>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented.#ctor(System.Int32)">
+            <summary>x</summary>
+        </member>
+        <member name="F:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented.Field">
+            <summary>x</summary>
+        </member>
+        <member name="P:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented.Prop">
+            <summary>x</summary>
+        </member>
+        <member name="E:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented.Raised">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.FullyDocumented.Method">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.AccessibilityMix">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.AccessibilityMix.#ctor(System.Int32)">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.InternalHolder">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.WithNested">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalRecord">
+            <summary>x</summary>
+            <param name="Documented">d</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalRecord.#ctor(System.String,System.Int32)">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.ParamlessRecord">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.ParamlessRecord.#ctor(System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="P:MimVnaRetrieval.Tests.XmlDocs.Samples.ParamlessRecord.Name">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.RecordWithOverride">
+            <summary>x</summary>
+            <param name="A">a</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.RecordWithOverride.#ctor(System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.NotARecord">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.NotARecord.#ctor(System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="P:MimVnaRetrieval.Tests.XmlDocs.Samples.NotARecord.Name">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.SampleEnum">
+            <summary>x</summary>
+        </member>
+        <member name="F:MimVnaRetrieval.Tests.XmlDocs.Samples.SampleEnum.One">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.ImplicitCtorOnly">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.AbstractImplicitCtor">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.ExplicitCtorOnly">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.TwoCtors">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.Overloads">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.Overloads.Do(System.Int32)">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.GeneratedMembers">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.GeneratedMembers.Run">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.GeneratedMembers.RunAsync">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.NonPositionalRecord">
+            <summary>x</summary>
+            <param name="Named">n</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.NonPositionalRecord.#ctor(System.String,System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="P:MimVnaRetrieval.Tests.XmlDocs.Samples.NonPositionalRecord.Listed">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalWithExtraCtor">
+            <summary>x</summary>
+            <param name="A">a</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalWithExtraCtor.#ctor(System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalWithExtraCtor.#ctor(System.String,System.Int32)">
+            <summary>x</summary>
+        </member>
+        <member name="P:MimVnaRetrieval.Tests.XmlDocs.Samples.PositionalWithExtraCtor.Extra">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.RecordWithHandwrittenDeconstruct">
+            <summary>x</summary>
+            <param name="Name">n</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.RecordWithHandwrittenDeconstruct.#ctor(System.String)">
+            <summary>x</summary>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.RecordWithHandwrittenDeconstruct.Deconstruct(System.String@)">
+            <summary>x</summary>
+        </member>
+        <member name="T:MimVnaRetrieval.Tests.XmlDocs.Samples.SampleRecordStruct">
+            <summary>x</summary>
+            <param name="V">v</param>
+        </member>
+        <member name="M:MimVnaRetrieval.Tests.XmlDocs.Samples.SampleRecordStruct.#ctor(System.Int32)">
+            <summary>x</summary>
+        </member>
+    </members>
+</doc>

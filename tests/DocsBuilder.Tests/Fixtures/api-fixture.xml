@@ -1,0 +1,104 @@
+<?xml version="1.0"?>
+<doc>
+    <assembly>
+        <name>Demo</name>
+    </assembly>
+    <members>
+        <member name="T:Demo.Core.Widget">
+            <summary>A widget that works with a <see cref="T:Demo.Core.Gadget"/> and reads a <see cref="T:System.IO.File"/>. Call <see cref="M:Demo.Core.Widget.Reset"/> first.</summary>
+            <remarks>
+                <para>Widgets are not thread safe.</para>
+                <para>Use <c>Reset</c> between runs. See <see cref="M:Demo.Core.Widget.Reset(System.Boolean)"/>.</para>
+                <list type="bullet">
+                    <item><description>First rule</description></item>
+                    <item><description>Second rule</description></item>
+                </list>
+                <code>var w = new Widget("a", 1);</code>
+            </remarks>
+        </member>
+        <member name="M:Demo.Core.Widget.#ctor(System.String,System.Int32)">
+            <summary>Creates a widget.</summary>
+            <param name="name">The widget name.</param>
+            <param name="size">How many slots it has.</param>
+            <exception cref="T:System.ArgumentNullException"><paramref name="name"/> is null.</exception>
+        </member>
+        <member name="P:Demo.Core.Widget.Name">
+            <summary>The widget name.</summary>
+        </member>
+        <member name="P:Demo.Core.Widget.Item(System.Int32)">
+            <summary>The slot at <paramref name="index"/>.</summary>
+            <param name="index">Zero-based slot index.</param>
+        </member>
+        <member name="M:Demo.Core.Widget.BeginSubmitAsync(System.Int64,System.Threading.CancellationToken)">
+            <summary>Starts a submission.</summary>
+            <param name="requestId">The request id.</param>
+            <param name="ct">Cancels the wait.</param>
+            <returns>The new job id, or <see langword="null"/> when nothing was queued.</returns>
+            <remarks>Runs on the thread pool. Also see <see cref="T:Demo.Core.Gadget"/>.</remarks>
+            <exception cref="T:System.InvalidOperationException">The widget is not reset.</exception>
+            <exception cref="T:Demo.Core.Gadget">The gadget is busy.</exception>
+        </member>
+        <member name="M:Demo.Core.Widget.Reset">
+            <summary>Resets the widget.</summary>
+        </member>
+        <member name="M:Demo.Core.Widget.Reset(System.Boolean)">
+            <summary>Resets the widget, optionally keeping its name.</summary>
+            <param name="keepName">True to keep the name.</param>
+        </member>
+        <member name="M:Demo.Core.Widget.Map``1(System.Collections.Generic.IEnumerable{``0},System.Func{``0,System.String})">
+            <summary>Maps items to text.</summary>
+            <typeparam name="T">The item type.</typeparam>
+            <param name="items">Items to map.</param>
+            <param name="format">Formats one item.</param>
+            <returns>The formatted text.</returns>
+        </member>
+        <member name="F:Demo.Core.Widget.MaxItems">
+            <summary>The most slots a widget can have.</summary>
+        </member>
+        <member name="E:Demo.Core.Widget.Changed">
+            <summary>Raised when the widget changes.</summary>
+        </member>
+        <member name="T:Demo.Core.Widget.Inner">
+            <summary>A nested helper.</summary>
+        </member>
+        <member name="M:Demo.Core.Widget.Inner.Run">
+            <summary>Runs the helper.</summary>
+        </member>
+        <member name="T:Demo.Core.Box`1">
+            <summary>Holds one value.</summary>
+        </member>
+        <member name="M:Demo.Core.Box`1.#ctor(`0)">
+            <summary>Wraps <paramref name="value"/>.</summary>
+            <param name="value">The value.</param>
+        </member>
+        <member name="P:Demo.Core.Box`1.Value">
+            <summary>The wrapped value.</summary>
+        </member>
+        <member name="T:Demo.Core.Gadget">
+            <summary>A gadget. Gadgets have a <see cref="P:Demo.Core.Widget.Name"/>.</summary>
+        </member>
+        <member name="T:Demo.Extra.Mode">
+            <summary>How to run.</summary>
+        </member>
+        <member name="F:Demo.Extra.Mode.Fast">
+            <summary>Skip checks.</summary>
+        </member>
+        <member name="F:Demo.Extra.Mode.Safe">
+            <summary>Check everything.</summary>
+        </member>
+        <member name="T:Demo.Extra.Escaper">
+            <summary>Handles text like &lt;script&gt;alert(1)&lt;/script&gt; &amp; "quotes" safely.</summary>
+            <remarks>Never emits <img src="http://example.org/x.png"/> markup.</remarks>
+        </member>
+        <member name="M:Demo.Extra.Escaper.Wrap(System.String@,System.Int32[],System.Collections.Generic.Dictionary{System.String,System.Collections.Generic.List{System.Int32}},System.Nullable{System.DateTime})">
+            <summary>Takes common shapes.</summary>
+            <param name="text">By reference.</param>
+            <param name="numbers">An array.</param>
+            <param name="map">A nested generic.</param>
+            <param name="when">A nullable.</param>
+        </member>
+        <member name="M:Demo.Extra.Undocumented.Run">
+            <summary>Belongs to a type that has no summary of its own.</summary>
+        </member>
+    </members>
+</doc>

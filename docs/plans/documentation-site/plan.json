@@ -1,0 +1,457 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "task-01",
+      "title": "Vendor OSU BUX branding subset and pinned Mermaid",
+      "depends_on": [],
+      "files": [
+        "docs/branding/README.md",
+        "docs/branding/docs.css",
+        "docs/branding/osu-navbar.svg",
+        "docs/branding/osu-horiz-gray.svg",
+        "docs/branding/favicon.ico",
+        "docs/branding/fonts/",
+        "docs/vendor/mermaid/mermaid.min.js",
+        "docs/vendor/mermaid/LICENSE",
+        "docs/vendor/mermaid/VERSION",
+        ".gitattributes"
+      ],
+      "file_ops": {
+        "docs/branding/README.md": "create",
+        "docs/branding/docs.css": "create",
+        "docs/branding/osu-navbar.svg": "create",
+        "docs/branding/osu-horiz-gray.svg": "create",
+        "docs/branding/favicon.ico": "create",
+        "docs/branding/fonts/": "create",
+        "docs/vendor/mermaid/mermaid.min.js": "create",
+        "docs/vendor/mermaid/LICENSE": "create",
+        "docs/vendor/mermaid/VERSION": "create",
+        ".gitattributes": "create"
+      },
+      "test_approach": "Asset checks run in task-12's site tests (hash of mermaid.min.js vs VERSION). In this task, verify by sha256sum and by grepping docs.css for no http(s) URLs.",
+      "criteria": [
+        "docs/branding contains osu-navbar.svg, osu-horiz-gray.svg and favicon.ico copied byte-for-byte from U:\\CodeRepository\\OSU Branding (BUX v1.6.6), plus Buckeye Sans Regular/SemiBold/Bold and Buckeye Serif Bold .woff2 under docs/branding/fonts/",
+        "docs/branding/README.md records the source path, BUX version v1.6.6, the file list, and that use is limited to OSU internal documentation",
+        "docs/branding/docs.css uses BUX values (scarlet #BA0C2F, gray #A7B1B7, shades #3F4443/#212325), Buckeye font stacks with system fallback, relative url() only, no http(s) URL, light theme, and print styles that hide navigation",
+        "mermaid.min.js works with a classic <script src> (no ES module syntax at top level: no top-level import/export)",
+        "Mermaid pinned to 12.4.1: download https://registry.npmjs.org/mermaid/-/mermaid-12.4.1.tgz into an empty folder outside the repo, verify it against the registry's dist.integrity (sha512), extract package/dist/mermaid.min.js and package/LICENSE; VERSION holds the version, the tarball URL and the SHA-256 of mermaid.min.js. If the download or verification fails, stop and report BLOCKED; never hand-write or substitute the file",
+        ".gitattributes marks docs/vendor/** and docs/branding/** as -text, and the SHA-256 of the checked-out mermaid.min.js equals VERSION"
+      ]
+    },
+    {
+      "id": "task-02",
+      "title": "DocsBuilder generator: manifest, rendering, links, Mermaid, branding, footer",
+      "depends_on": [
+        "task-01"
+      ],
+      "files": [
+        "tools/DocsBuilder/DocsBuilder.csproj",
+        "tools/DocsBuilder/",
+        "tests/DocsBuilder.Tests/DocsBuilder.Tests.csproj",
+        "tests/DocsBuilder.Tests/",
+        "MimVnaRetrieval.sln",
+        ".gitignore"
+      ],
+      "file_ops": {
+        "tools/DocsBuilder/DocsBuilder.csproj": "create",
+        "tools/DocsBuilder/": "create",
+        "tests/DocsBuilder.Tests/DocsBuilder.Tests.csproj": "create",
+        "tests/DocsBuilder.Tests/": "create",
+        "MimVnaRetrieval.sln": "modify",
+        ".gitignore": "modify"
+      },
+      "test_approach": "xUnit tests in tests/DocsBuilder.Tests build small fixture sites (fixture markdown + fixture manifest in a temp folder) and assert on the generated HTML and exit codes. RED first for each rule.",
+      "criteria": [
+        "tools/DocsBuilder is a console project targeting net10.0-windows with RuntimeIdentifier win-x64 (as are DocsBuilder.Tests), in MimVnaRetrieval.sln, referencing Markdig (pinned version); the service project does not reference Markdig",
+        "The manifest (site.json) lists rendered pages (source, output path, title, order, section, sites user/staff) and copied files (source, site, target); duplicate output paths are a build error",
+        "Output is <out>/user and <out>/staff, each self-contained with assets/ (css, fonts, logos, favicon, mermaid.min.js) and relative links only; artifacts/ is git-ignored",
+        "Links foo.md#x are rewritten to foo.html#x (respecting manifest output paths); a link to a page or copied file not present in the same site, a missing anchor, or a missing source/copy file makes the tool exit non-zero naming file and line",
+        "```mermaid blocks render as <pre class=\"mermaid\">",
+        "Every page has the OSU navbar SVG, a header 'MimVnaRetrieval · Radiation Oncology', sidebar navigation listing only that site's pages, an in-page contents list from headings, and a footer matching 'Built \\d{4}-\\d{2}-\\d{2} from (\\w{7,}|unknown commit)'; when git is unavailable the footer says 'unknown commit' and the build succeeds",
+        "No generated HTML references http:// or https:// in src, <link href>, CSS url() or @import; external URLs appear only in <a href>",
+        "The build writes to a temp folder and swaps it into --out only on success; a failed build leaves the previous output untouched",
+        "Each rule above has a failing-then-passing test in tests/DocsBuilder.Tests",
+        "--root <dir> is optional; the default walks up from the current directory to the folder containing MimVnaRetrieval.sln. Defaults: manifest <root>/docs/guide/site.json (override --manifest), branding <root>/docs/branding, Mermaid <root>/docs/vendor/mermaid; manifest paths are relative to root",
+        "The commit comes from 'git rev-parse --short HEAD' run in root with a 5 s timeout; any failure gives 'unknown commit'. The date is the local date as yyyy-MM-dd. The 'unknown commit' test uses a temp root that is not a git repo",
+        "Markdig uses UseAdvancedExtensions() (generic attributes and auto-identifiers), so headings can carry explicit {#id} anchors",
+        "Only pages containing at least one mermaid block load assets/mermaid.min.js (relative classic <script>) followed by a classic init script calling mermaid.initialize({startOnLoad:true, theme:'base', themeVariables: BUX colours}); pages without diagrams load no Mermaid script"
+      ]
+    },
+    {
+      "id": "task-03",
+      "title": "XML doc-ID builder and coverage checker (not yet enforced)",
+      "depends_on": [],
+      "files": [
+        "src/MimVnaRetrieval/MimVnaRetrieval.csproj",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/DocIdBuilderTests.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocSliceTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/MimVnaRetrieval.csproj": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs": "create",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/DocIdBuilderTests.cs": "create",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs": "create",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocSliceTests.cs": "create"
+      },
+      "test_approach": "Unit tests on sample types declared inside the test project (class, record with primary ctor, nested type, generic method, enum, event, operator, overloads) with known doc IDs and a hand-written XML doc fixture.",
+      "criteria": [
+        "MimVnaRetrieval.csproj sets GenerateDocumentationFile=true (CS1591 stays a warning in this task); build still exits 0",
+        "A doc-ID builder maps reflection members to XML doc IDs (T:, M: incl. #ctor, parameter type lists, generic arity, nested types, P:, F:, E:) and is unit-tested on each member kind",
+        "The coverage checker counts members declared in the assembly whose effective accessibility is public, internal, protected or protected internal (public members of internal types count)",
+        "It excludes: [CompilerGenerated] members/types or names containing '<' (so record-synthesized Equals/GetHashCode/ToString/PrintMembers/Deconstruct/<Clone>$ are excluded, but hand-written overrides count); accessors (IsSpecialName) except declared operators; enum value__; the top-level-statements Program type; a parameterless ctor with no XML entry on a type declaring no other ctor",
+        "A positional record property (name matches a primary-constructor parameter) counts as documented only if the type's XML entry has <param name> for it",
+        "TypesDeclaredIn(files) reads type names (class, record, struct, interface, enum, incl. nested) from the .cs source by regex and matches Type.Name with generic arity stripped; XmlDocSliceTests reads env var XMLDOC_SLICE (comma-separated file names), checks only those files' types, and passes trivially when unset; rule tests cover every inclusion and exclusion above",
+        "MimVnaRetrieval.xml is present in the test project's output folder (copied through the ProjectReference) and the checker loads it from there"
+      ]
+    },
+    {
+      "id": "task-04",
+      "title": "XML doc comments: Mim.cs and Repository.cs",
+      "depends_on": [
+        "task-03"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Mim.cs",
+        "src/MimVnaRetrieval/Repository.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Mim.cs": "modify",
+        "src/MimVnaRetrieval/Repository.cs": "modify"
+      },
+      "test_approach": "XMLDOC_SLICE=<this task's file names> dotnet test --filter XmlDocSlice must pass; build and full test suite stay green.",
+      "criteria": [
+        "Every counted type and member declared in Mim.cs and Repository.cs has an XML doc entry; the coverage checker filtered to these files reports zero missing",
+        "Positional records have a <param> for every parameter; no CS1573 or CS1574 warnings from these files",
+        "Comments describe actual behaviour (verified against the code), contain no PHI, and the diff of these files contains only comment lines (git diff -w shows only lines starting with ///)"
+      ]
+    },
+    {
+      "id": "task-05",
+      "title": "XML doc comments: Orchestrator, IntakeWorker, SelectionEngine, JobFile, JobFileArchive",
+      "depends_on": [
+        "task-03"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "src/MimVnaRetrieval/IntakeWorker.cs",
+        "src/MimVnaRetrieval/SelectionEngine.cs",
+        "src/MimVnaRetrieval/JobFile.cs",
+        "src/MimVnaRetrieval/JobFileArchive.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "src/MimVnaRetrieval/IntakeWorker.cs": "modify",
+        "src/MimVnaRetrieval/SelectionEngine.cs": "modify",
+        "src/MimVnaRetrieval/JobFile.cs": "modify",
+        "src/MimVnaRetrieval/JobFileArchive.cs": "modify"
+      },
+      "test_approach": "XMLDOC_SLICE=<this task's file names> dotnet test --filter XmlDocSlice must pass; build and full test suite stay green.",
+      "criteria": [
+        "Every counted type and member declared in these five files has an XML doc entry; the coverage checker filtered to these files reports zero missing",
+        "Positional records have a <param> for every parameter; no CS1573 or CS1574 warnings from these files",
+        "The stale Orchestrator class summary describing 'always resubmit' reconciliation is corrected to the current behaviour",
+        "Comments describe actual behaviour (verified against the code), contain no PHI, and the diff contains only comment lines (git diff -w shows only lines starting with ///)"
+      ]
+    },
+    {
+      "id": "task-06",
+      "title": "XML doc comments: Cli, Options, OptionsValidation, ResultWriter, Security, SingleInstanceGuard, RepeatedFailureLog, Program (ServiceSetup)",
+      "depends_on": [
+        "task-03"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Cli.cs",
+        "src/MimVnaRetrieval/Options.cs",
+        "src/MimVnaRetrieval/OptionsValidation.cs",
+        "src/MimVnaRetrieval/ResultWriter.cs",
+        "src/MimVnaRetrieval/Security.cs",
+        "src/MimVnaRetrieval/SingleInstanceGuard.cs",
+        "src/MimVnaRetrieval/RepeatedFailureLog.cs",
+        "src/MimVnaRetrieval/Program.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Cli.cs": "modify",
+        "src/MimVnaRetrieval/Options.cs": "modify",
+        "src/MimVnaRetrieval/OptionsValidation.cs": "modify",
+        "src/MimVnaRetrieval/ResultWriter.cs": "modify",
+        "src/MimVnaRetrieval/Security.cs": "modify",
+        "src/MimVnaRetrieval/SingleInstanceGuard.cs": "modify",
+        "src/MimVnaRetrieval/RepeatedFailureLog.cs": "modify",
+        "src/MimVnaRetrieval/Program.cs": "modify"
+      },
+      "test_approach": "XMLDOC_SLICE=<this task's file names> dotnet test --filter XmlDocSlice must pass; build and full test suite stay green.",
+      "criteria": [
+        "Every counted type and member declared in these seven files has an XML doc entry; the coverage checker filtered to these files reports zero missing",
+        "Every Options property comment states its code default and unit",
+        "No CS1573 or CS1574 warnings from these files",
+        "Comments describe actual behaviour (verified against the code), contain no PHI, and the diff contains only comment lines (git diff -w shows only lines starting with ///)",
+        "ServiceSetup and its members in Program.cs are documented; the top-level statements are untouched"
+      ]
+    },
+    {
+      "id": "task-07",
+      "title": "Enforce XML docs at build time",
+      "depends_on": [
+        "task-04",
+        "task-05",
+        "task-06"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/MimVnaRetrieval.csproj",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/MimVnaRetrieval.csproj": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageTests.cs": "create"
+      },
+      "test_approach": "Full-assembly coverage test in the suite; a test that reads the csproj and asserts the flags; manual RED check by temporarily removing one /// from a public and an internal member (reverted).",
+      "criteria": [
+        "MimVnaRetrieval.csproj has <WarningsAsErrors>$(WarningsAsErrors);CS1591;CS1573;CS1574</WarningsAsErrors>; a test asserts these properties",
+        "dotnet build MimVnaRetrieval.sln exits 0 with zero CS1591/CS1573/CS1574 diagnostics",
+        "XmlDocCoverageTests runs the checker over the whole MimVnaRetrieval assembly and passes, listing each offender on failure",
+        "Removing a /// from a public member fails the build and from an internal member fails XmlDocCoverageTests (verified, then reverted)"
+      ]
+    },
+    {
+      "id": "task-08",
+      "title": "DocsBuilder API reference from the XML doc file",
+      "depends_on": [
+        "task-02"
+      ],
+      "files": [
+        "tools/DocsBuilder/",
+        "tests/DocsBuilder.Tests/",
+        "tools/DocsBuilder/DocsBuilder.csproj"
+      ],
+      "file_ops": {
+        "tools/DocsBuilder/": "modify",
+        "tests/DocsBuilder.Tests/": "modify",
+        "tools/DocsBuilder/DocsBuilder.csproj": "modify"
+      },
+      "test_approach": "Fixture XML doc file with types, members, params, returns, remarks and <see cref>; assert generated api/*.html pages and links. RED first.",
+      "criteria": [
+        "Given an XML doc file path, DocsBuilder writes api/index.html and one api/<Type>.html per documented type to the staff site only, grouped by namespace",
+        "Pages render summary, param, returns, remarks, exception and <see cref> (resolved to a link when the target type is in the reference, plain code text otherwise)",
+        "The API pages use the same layout (navbar, header, sidebar, footer) and pass the link checker",
+        "A missing XML doc file makes the tool exit non-zero",
+        "DocsBuilder has a ProjectReference to the service so 'dotnet run' builds it and MimVnaRetrieval.xml lands in DocsBuilder's output; --xml defaults to AppContext.BaseDirectory/MimVnaRetrieval.xml; tests pass --xml explicitly",
+        "The staff sidebar has an 'API reference' entry, and api/*.html count as valid link targets on the staff site only"
+      ]
+    },
+    {
+      "id": "task-09",
+      "title": "Submitter content: landing, guide, examples, results, FAQ, how it works, template",
+      "depends_on": [],
+      "files": [
+        "docs/guide/index.md",
+        "docs/guide/submitter-guide.md",
+        "docs/guide/examples.md",
+        "docs/guide/results.md",
+        "docs/guide/faq.md",
+        "docs/guide/how-it-works.md",
+        "docs/templates/job-template.csv",
+        "examples/brain-mri-pilot.mimjob",
+        "examples/"
+      ],
+      "file_ops": {
+        "docs/guide/index.md": "create",
+        "docs/guide/submitter-guide.md": "create",
+        "docs/guide/examples.md": "create",
+        "docs/guide/results.md": "create",
+        "docs/guide/faq.md": "create",
+        "docs/guide/how-it-works.md": "create",
+        "docs/templates/job-template.csv": "create",
+        "examples/brain-mri-pilot.mimjob": "modify",
+        "examples/": "create"
+      },
+      "test_approach": "Content task; verified against the code by reading it, then mechanically by task-11's coverage tests. Locally: run the service CLI 'validate' on each example with a test appsettings, and grep for non-SYNTH MRNs.",
+      "criteria": [
+        "submitter-guide.md documents every job-file directive (table, first cell `--name`) and every data column with limits, validation, the spreadsheet warning, how to validate and submit, with the share path as a placeholder",
+        "results.md documents every column of both result CSVs, every JobStatus and RequestStatus and every selection reason code as backtick table cells",
+        "faq.md lists each rejection message (by stable fragment) with its fix, review reasons and expected timings",
+        "how-it-works.md explains the lifecycle and selection rules in plain language with at least one ```mermaid diagram",
+        "examples.md has three worked jobs (closest MR study, all CT in a window, multi-reference patient), each as a file under examples/ linked for download",
+        "docs/templates/job-template.csv has directive lines with <placeholder> values, the header row, two SYNTH rows, and the guide explains filling it in Excel with Text columns and saving as CSV UTF-8 with the .mimjob extension",
+        "examples/brain-mri-pilot.mimjob uses SYNTH MRNs, a placeholder --owner, and no longer names MIM-RECEIVER",
+        "No user page names a server, AE ID, SQL right, domain account or other staff-only detail, and no page links to a staff-only page",
+        "Every MRN is SYNTH-prefixed and every sample UID starts with 1.2.3.4.5."
+      ]
+    },
+    {
+      "id": "task-13",
+      "title": "install-service.ps1 -DocsDir deployment with ACLs",
+      "depends_on": [],
+      "files": [
+        "deploy/install-service.ps1",
+        "deploy/MimVnaInstall.psm1",
+        "tests/deploy/MimVnaInstall.Tests.ps1"
+      ],
+      "file_ops": {
+        "deploy/install-service.ps1": "modify",
+        "deploy/MimVnaInstall.psm1": "modify",
+        "tests/deploy/MimVnaInstall.Tests.ps1": "modify"
+      },
+      "test_approach": "Pester tests on new helpers (validation, folder replace, ACL arguments) with mocked icacls/Copy-Item; existing ASCII and PS 5.1 parse tests stay green. RED first.",
+      "criteria": [
+        "install-service.ps1 accepts optional -DocsDir; before Stop-Service or any copy it verifies <DocsDir>\\user\\index.html and <DocsDir>\\staff\\index.html exist and that -SubmitterGroup is given, else stops with nothing changed",
+        "DataRoot\\Docs is created if missing, its ACL set before copying (inheritance removed; Administrators and SYSTEM full; service account read; submitter group (OI)(CI)RX), Docs\\* removed (folder kept), then user\\* copied",
+        "InstallDir\\docs gets an explicit ACL (inheritance removed; Administrators and SYSTEM full; service account read; no Users) and its contents are replaced from staff\\*",
+        "Without -DocsDir the script prints a warning that docs were not deployed and continues",
+        "Native icacls calls check $LASTEXITCODE as the script already does; the script stays ASCII-only and parses under Windows PowerShell 5.1",
+        "Pester tests cover the validation failures, the replace behaviour and the ACL arguments; all deploy tests pass"
+      ]
+    },
+    {
+      "id": "task-10",
+      "title": "Staff content: operator, process, architecture, known limitations, security, development",
+      "depends_on": [
+        "task-13"
+      ],
+      "files": [
+        "docs/guide/operator-guide.md",
+        "docs/guide/process.md",
+        "docs/guide/architecture.md",
+        "docs/guide/known-limitations.md",
+        "docs/guide/security.md",
+        "docs/guide/development.md"
+      ],
+      "file_ops": {
+        "docs/guide/operator-guide.md": "create",
+        "docs/guide/process.md": "create",
+        "docs/guide/architecture.md": "create",
+        "docs/guide/known-limitations.md": "create",
+        "docs/guide/security.md": "create",
+        "docs/guide/development.md": "create"
+      },
+      "test_approach": "Content task; verified against code and sql/*.sql by reading, then mechanically by task-11's coverage tests.",
+      "criteria": [
+        "operator-guide.md covers install (incl. -DocsDir), upgrade, the manual SMB share step naming DataRoot\\Docs, token rotation, every CLI command, status/cancel, monitoring and troubleshooting, and a settings table with every settable option as `Section:Key` with code default and meaning",
+        "process.md describes intake, planning, retrieval, selection, copy, close-out, results, reconciliation and retries, with ```mermaid state diagrams for job, request and transfer lifecycles, and every TransferStatus as a backtick table cell",
+        "architecture.md covers components and workers, the single-instance lock, every table and column in sql/001 and sql/002, the MIM API calls used, and options validation",
+        "known-limitations.md holds README §6 (MIM API behaviour) and §7 (verification items) with anchors verify-or-group, verify-event-rules, verify-retention, verify-reconciliation, verify-multi-job-ids, reflecting the 2026-12-04 decisions",
+        "security.md covers the PHI flow (mermaid diagram), folder and docs ACLs, token storage, accepted risks/decisions, and every audit event type as a backtick table cell",
+        "development.md covers build, test (incl. LocalDB), docs build command, release steps (publish, build docs, install with -PublishDir and -DocsDir) and a release checklist that includes opening both sites from the UNC share; it links the rendered records",
+        "Every statement is consistent with the code at HEAD; no real PHI",
+        "The five #verify-… anchors in known-limitations.md use explicit {#verify-…} heading attributes"
+      ]
+    },
+    {
+      "id": "task-11",
+      "title": "Doc-coverage tests (1-10) and rejection corpus; fix any gaps found",
+      "depends_on": [
+        "task-09",
+        "task-10"
+      ],
+      "files": [
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs",
+        "tests/MimVnaRetrieval.Tests/DocsCorpus/",
+        "tests/MimVnaRetrieval.Tests/MimVnaRetrieval.Tests.csproj",
+        "docs/guide/",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs",
+        "examples/",
+        "docs/templates/"
+      ],
+      "file_ops": {
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs": "create",
+        "tests/MimVnaRetrieval.Tests/DocsCorpus/": "create",
+        "tests/MimVnaRetrieval.Tests/MimVnaRetrieval.Tests.csproj": "modify",
+        "docs/guide/": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs": "create",
+        "examples/": "modify",
+        "docs/templates/": "modify"
+      },
+      "test_approach": "Write each coverage test, confirm it detects a deliberately removed entry (RED), then fix docs until GREEN.",
+      "criteria": [
+        "'Appears' means a whole-word backtick token or a backtick first table cell, never a bare substring; a helper implements both and is unit-tested (`COMPLETED` does not match `COMPLETED_WITH_ISSUES`)",
+        "Test 1: every public settable property of each options class (computed get-only excluded) appears as `Section:Key` table cell in operator-guide.md",
+        "Test 2: every JobStatus and RequestStatus constant is a table cell in results.md; every TransferStatus in process.md",
+        "Test 3: reason-code literals scanned from SelectionEngine.cs equal a hard-coded expected list, and each is a table cell in results.md",
+        "Test 4: audit events = AuditAsync literals ∪ 'X' values in INSERT INTO mvr.AuditEvent SQL ∪ JOB_ + terminal JobStatus; equals a hard-coded expected list; each is a table cell in security.md",
+        "Test 5: Cli.Commands (private, by reflection) appear as tokens in operator-guide.md, with help/--help/-h counted as one entry",
+        "Test 6: KnownDirectives (private, by reflection) appear as `--name` table cells in submitter-guide.md",
+        "Test 7: both ResultWriter header literals are found (test fails if not) and every column is a table cell in results.md",
+        "Test 8: a corpus under DocsCorpus/ drives Decode, Parse and LocationResolver.Resolve; the three IntakeWorker literal messages are fixed entries checked by source-literal scan; messages normalised by stripping 'Line n: ' via a fragment table; the corpus produces every fragment and each fragment appears in faq.md",
+        "Test 9: mrn-column values in .mimjob/.csv files and fenced csv/text blocks start with SYNTH (case-insensitive) or are <placeholder>; across all markdown no UID-shaped string outside the 1.2.3.4.5. and 1.2.840.10008. roots, no 'MRN <value>' where the value contains a digit (MRN[:\\s]+(?=[A-Za-z0-9]*\\d)[A-Za-z0-9]{5,}) unless SYNTH, no DOB-labelled date",
+        "Test 10: every examples/*.mimjob and the template (placeholders substituted from a fixed table) parse with JobFileParser.Parse with zero errors using test options with suitable allow-lists",
+        "All tests pass on the finished docs; any doc gap found is fixed in docs/guide, not by weakening a test",
+        "The PHI scanning logic lives in tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs so it can be linked into DocsBuilder.Tests",
+        "Tests find the repo root by walking up from AppContext.BaseDirectory to MimVnaRetrieval.sln"
+      ]
+    },
+    {
+      "id": "task-12",
+      "title": "Assemble the site: manifest, README hub, records, run-sheet links, end-to-end site tests",
+      "depends_on": [
+        "task-01",
+        "task-02",
+        "task-07",
+        "task-08",
+        "task-11"
+      ],
+      "files": [
+        "docs/guide/site.json",
+        "README.md",
+        "docs/pilot/2026-12-04-pilot-run-sheet.md",
+        "tests/DocsBuilder.Tests/SiteBuildTests.cs",
+        "tests/DocsBuilder.Tests/DocsBuilder.Tests.csproj",
+        "docs/guide/"
+      ],
+      "file_ops": {
+        "docs/guide/site.json": "create",
+        "README.md": "modify",
+        "docs/pilot/2026-12-04-pilot-run-sheet.md": "modify",
+        "tests/DocsBuilder.Tests/SiteBuildTests.cs": "create",
+        "tests/DocsBuilder.Tests/DocsBuilder.Tests.csproj": "modify",
+        "docs/guide/": "modify"
+      },
+      "test_approach": "End-to-end test builds the real site from the repo into a temp folder and asserts AC1-6, 8, 10 (generated-output PHI), 12, 14, 15.",
+      "criteria": [
+        "site.json lists every guide page (user+staff or staff), README as readme.html, rendered records under records/<folder>/ (docs/triage/README.md -> records/triage/index.html), copies of examples/*.mimjob and the template into both sites' downloads/, and docs/api/assistant.html into staff vendor/",
+        "dotnet run --project tools/DocsBuilder -- --out <dir> exits 0 and produces <dir>/user/index.html and <dir>/staff/index.html",
+        "The user site contains only pages and copies flagged user; no user file links to a page absent from the user site",
+        "Every internal link and anchor in both generated sites resolves",
+        "Every page has the navbar, the 'MimVnaRetrieval · Radiation Oncology' header and the footer pattern; pages with a diagram (and only those) load assets/mermaid.min.js via a relative classic script; the vendored mermaid SHA-256 matches VERSION",
+        "The staff site has an API page for every type XmlDocCoverageTests counts",
+        "No *.html under <dir>/user and no file under <dir>/user/downloads contains MIM-RECEIVER (case-insensitive), the DefaultStagingAe GUID from appsettings.json, or a case-sensitive DOMAIN\\account pattern",
+        "README.md is at most 120 lines, links every staff-site manifest page, has no heading text equal to any guide heading, and has no fenced code block",
+        "known-limitations.md has the five #verify-… anchors; the pilot run sheet links them and no longer contains 'README §7'",
+        "The full build and test suite pass",
+        "DocsBuilder.Tests.csproj links tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs and Docs/PhiScan.cs via <Compile Include Link> and references the service project; tests find the repo root by walking up from AppContext.BaseDirectory to MimVnaRetrieval.sln",
+        "The PHI checks of coverage test 9 pass on rendered *.html (including api/) and downloads/ in both sites; staff vendor/ (third-party byte-for-byte copy) is excluded",
+        "The vendor spec's sidebar entry and title read 'MIM Assistant API (vendor specification)'"
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "task-01",
+      "task-03",
+      "task-09",
+      "task-13"
+    ],
+    [
+      "task-02",
+      "task-04",
+      "task-05",
+      "task-06",
+      "task-10"
+    ],
+    [
+      "task-07",
+      "task-08",
+      "task-11"
+    ],
+    [
+      "task-12"
+    ]
+  ],
+  "metadata": {
+    "created": "2026-12-04",
+    "spec": "docs/specs/2026-12-04-documentation-site.md",
+    "profile": "project-profile.yml",
+    "deferred": []
+  }
+}

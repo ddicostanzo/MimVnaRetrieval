@@ -1,0 +1,164 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "task-01",
+      "title": "DocsBuilder robustness: swap rollback (CR-3), raw-HTML links (G2a-2), offline-scan tests (G2a-3), git resolution (G2a-4)",
+      "depends_on": [],
+      "files": [
+        "tools/DocsBuilder/SiteBuilder.cs",
+        "tools/DocsBuilder/GitInfo.cs",
+        "tests/DocsBuilder.Tests/SwapTests.cs",
+        "tests/DocsBuilder.Tests/LinkTests.cs",
+        "tests/DocsBuilder.Tests/ReviewFixTests.cs",
+        "tests/DocsBuilder.Tests/GitInfoTests.cs"
+      ],
+      "file_ops": {
+        "tools/DocsBuilder/SiteBuilder.cs": "modify",
+        "tools/DocsBuilder/GitInfo.cs": "modify",
+        "tests/DocsBuilder.Tests/SwapTests.cs": "modify",
+        "tests/DocsBuilder.Tests/LinkTests.cs": "modify",
+        "tests/DocsBuilder.Tests/ReviewFixTests.cs": "modify",
+        "tests/DocsBuilder.Tests/GitInfoTests.cs": "create"
+      },
+      "test_approach": "xUnit in DocsBuilder.Tests. Swap: inject a move delegate that fails when moving a placed new site aside, assert the old site is restored. Links: fixture pages with raw <a href> (good anchor, raw id/name anchor, bad anchor, relative file, external, and <a href> inside a code span/fenced block which must be ignored). Git: add internal GitInfo.Resolve(name, pathEnv, pathExt, isWindows) and unit-test it with empty temp files (no process start, no reliance on the shared current directory); red-first = the resolver does not exist / the old code path consults the current directory. Every new test run red against the unfixed code first ([[fix-removes-test-failure-inducer-vacuous-green]]).",
+      "criteria": [
+        "CR-3: when moving a placed new site aside fails during rollback, Swap deletes it in place and restores the old site; a test with an injected move failure shows the old site content back at the live path",
+        "CR-3: when both the move-aside and the in-place delete fail, Swap still throws SwapRestoreException naming the leftover (existing behaviour kept, existing SwapTests pass)",
+        "G2a-2: raw HTML is checked by walking Markdig HtmlInline/HtmlBlock nodes (so <a href> inside code spans or fenced blocks is not checked); a raw <a href=\"#missing\"> is a build error naming the page and anchor; <a href=\"#existing\"> builds, where existing anchors include Markdig heading/attribute ids and raw HTML id/name attributes",
+        "G2a-2: a raw HTML <a href> with a relative non-anchor target is a build error telling the author to use Markdown link syntax; http, https and mailto hrefs in raw HTML build",
+        "G2a-2: the real docs (dotnet run --project tools/DocsBuilder -- --out <temp>) still build with exit 0, or any raw-HTML link it now flags is fixed in the doc",
+        "G2a-3: tests pin that <object data=//...>, <embed src=https://...> and <source srcset=\"a.png 1x, https://x/b.png 2x\"> are rejected; each test fails when the matching regex is disabled",
+        "G2a-4: a bare GitExecutable ('git') is resolved by an internal GitInfo.Resolve(name, pathEnv, pathExt, isWindows) only from absolute PATH directories (trying PATHEXT extensions on Windows); unit tests with empty temp files show a match in the current directory or in a relative PATH entry is never returned, and an absolute PATH match is",
+        "G2a-4: an absolute GitExecutable path is used as given; an unresolvable name gives GitInfo.Unknown",
+        "dotnet build MimVnaRetrieval.sln and dotnet test tests/DocsBuilder.Tests pass"
+      ]
+    },
+    {
+      "id": "task-02",
+      "title": "API reference signature cosmetics (G3-5)",
+      "depends_on": [],
+      "files": [
+        "tools/DocsBuilder/ApiReference.cs",
+        "tools/DocsBuilder/ApiRenderer.cs",
+        "tests/DocsBuilder.Tests/ApiReferenceTests.cs"
+      ],
+      "file_ops": {
+        "tools/DocsBuilder/ApiReference.cs": "modify",
+        "tools/DocsBuilder/ApiRenderer.cs": "modify",
+        "tests/DocsBuilder.Tests/ApiReferenceTests.cs": "modify"
+      },
+      "test_approach": "xUnit with hand-written XML doc member IDs (no compiler needed): explicit generic interface implementation (M:N.C#System#Collections#Generic#IEnumerable{T}#GetEnumerator style), op_Addition, op_Implicit/op_Explicit with ~ return type, and a function-pointer parameter. Assert the rendered signature/heading text. Run red first.",
+      "criteria": [
+        "G3-5: an explicit implementation of a generic interface member renders its interface name with angle brackets (for example IEnumerable<T>.GetEnumerator), never with { } braces; this includes closed generic interfaces with dotted type arguments, e.g. System#IEquatable{N#Foo}#Equals renders as IEquatable<Foo>.Equals",
+        "G3-5: user-defined operators render as 'operator +', 'operator ==' and so on; op_Implicit/op_Explicit render as 'implicit operator <Type>'/'explicit operator <Type>' using the return type after ~",
+        "G3-5: a function-pointer parameter type renders as delegate*<...> (or, if the doc-ID form cannot be parsed, as a readable fallback that contains no raw '=FUNC:' text) and does not throw",
+        "Page file names are unchanged; anchors change only for the affected members (operators, explicit generic interface implementations, function-pointer members) because AssignAnchors derives them from Signature; existing ApiReferenceTests and SiteBuildTests pass",
+        "dotnet test tests/DocsBuilder.Tests passes"
+      ]
+    },
+    {
+      "id": "task-03",
+      "title": "XML doc coverage helper accuracy (G1-3, G1-4, G1-5)",
+      "depends_on": [],
+      "files": [
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/SampleTypes.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/DocIdBuilderTests.cs"
+      ],
+      "file_ops": {
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/SampleTypes.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/DocIdBuilderTests.cs": "modify"
+      },
+      "test_approach": "xUnit over SampleTypes (add a same-named type in a second namespace, a non-positional record with an extra constructor whose parameter names match properties, and a positional record). G1-5 reads MimVnaRetrieval.xml produced by the service build (copy it next to the test dll the way DocsBuilder.Tests does, or locate it from the build output) and compares it with DocId over the reflected members. Run red first.",
+      "criteria": [
+        "G1-3: TypesDeclaredIn returns only types whose namespace (file-scoped or block) and enclosing-type chain match the declaration in the given file; a same-named type in another namespace is not returned (test fails on the old name-only match)",
+        "G1-4: properties are exempt as positional-record parameters only for a record with a compiler-generated Deconstruct, and only for the constructor whose parameter names and types match Deconstruct's out parameters; a non-positional record with an ordinary constructor gets no exemption (test fails on the old rule)",
+        "G1-5: a test asserts every <member name> ID in the compiler-produced MimVnaRetrieval.xml equals the DocId built for a reflected member of the MimVnaRetrieval assembly, and every documented member that XmlDocCoverage checks has its DocId in that file",
+        "XmlDocSliceTests and the build-time doc enforcement still pass with no new suppressions; the private XmlDocCoverage.TypeIsChecked keeps its name (SiteBuildTests reflects on it)",
+        "dotnet test tests/MimVnaRetrieval.Tests --filter FullyQualifiedName~XmlDocs passes",
+        "dotnet build MimVnaRetrieval.sln and dotnet test tests/DocsBuilder.Tests pass (XmlDocCoverage.cs is compile-linked into DocsBuilder.Tests)"
+      ]
+    },
+    {
+      "id": "task-04",
+      "title": "Doc-coverage and PHI scan gaps (G4-6 to G4-11)",
+      "depends_on": [],
+      "files": [
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs"
+      ],
+      "file_ops": {
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs": "modify"
+      },
+      "test_approach": "Tighten DocsCoverageTests and PhiScan; for each rule add a mutation-style unit test (PhiScanTests or a small helper test) that shows the old check passes the bad input and the new one fails it. Run the full DocsCoverageTests against the real docs; fix any doc a tightened check flags rather than loosening the check.",
+      "criteria": [
+        "G4-6: Test 8 requires every part of a '...'-split fragment to appear in one and the same FAQ table row; a helper test shows parts split across two rows fail",
+        "G4-7: Test 2 asserts each scanned status set (JobStatus, RequestStatus, TransferStatus) is non-empty before comparing",
+        "G4-8: Test 7 reads ResultWriter.cs through CodeOf (comments stripped)",
+        "G4-9: Test 9 also scans tools/DocsBuilder/README.md when it exists, and scans each DocsCorpus file as a job file (mrn rule applied, one scan per file) asserting at least 10 corpus files were scanned; the deliberately bad corpus values (parse/row-errors.txt '9.07953E+08', parse/skip-warnings.txt 'not a number!') are allow-listed by file and value in the test, and the test fails if an allow-list entry no longer matches anything",
+        "G4-9: every fenced code block in docs/ (any info string) whose first non-blank line is '#!MIMJOB v1' is parsed by the real JobFile parser (placeholders substituted as in Test 10) with no errors; the test asserts at least 4 such blocks were found (submitter-guide.md and examples.md today). The block extraction lives in DocsCoverageTests, not PhiScan",
+        "G4-10: Test 10 fails on parser warnings as well as errors, and its placeholder check rejects any remaining <...> token or TODO/TBD/XXX in lines the parser reads",
+        "G4-11: the PhiScan mrn rule takes the header only from the first line that is not blank, not a '#' comment and not a '#MIM' directive; a unit test shows a later line containing an 'mrn' cell is not treated as a header",
+        "No real PHI in any test input (synthetic SYNTH values and 1.2.3.4.5 UIDs only); dotnet test tests/MimVnaRetrieval.Tests --filter \"FullyQualifiedName~DocsCoverage|FullyQualifiedName~PhiScan\" passes",
+        "PhiScan.cs stays standard-library only; dotnet build MimVnaRetrieval.sln and dotnet test tests/DocsBuilder.Tests pass (PhiScan.cs is compile-linked into DocsBuilder.Tests)"
+      ]
+    },
+    {
+      "id": "task-05",
+      "title": "Built-site tests and doc notes (G4-12, SP-1, SP-2, SP-3, triage README)",
+      "depends_on": [
+        "task-01",
+        "task-04"
+      ],
+      "files": [
+        "tests/DocsBuilder.Tests/SiteBuildTests.cs",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs",
+        "docs/api/README.md",
+        "docs/triage/README.md"
+      ],
+      "file_ops": {
+        "tests/DocsBuilder.Tests/SiteBuildTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs": "modify",
+        "docs/api/README.md": "modify",
+        "docs/triage/README.md": "modify"
+      },
+      "test_approach": "SiteBuildTests over the real built site. G4-12 reuses the existing compile-link of PhiScan.cs into DocsBuilder.Tests; add a public PhiScan entry point that applies the UID/MRN/birth-date text rules to an arbitrary string (no rule copies), unit-tested in PhiScanTests. Show each new check fails on a planted synthetic violation in a temp copy of the built output. Run red first.",
+      "criteria": [
+        "G4-12: a test scans every built .html page's attribute values, HTML comments and <script> contents with the same UID/MRN/birth-date rules as PhiScan, skipping only assets/mermaid.min.js and vendor/assistant.html by name; a planted synthetic violation in an attribute, a comment and a script each fails it",
+        "SP-2: the AC3/AC5/AC6/PHI tests skip only vendor/assistant.html; the rendered vendor/index.html is scanned",
+        "SP-3: the external-resource test scans assets/docs.css for url(//...), url(http...) and @import, and fails on a planted one",
+        "SP-1: docs/api/README.md says vendor/assistant.html loads Redoc and fonts from a CDN and so needs internet access",
+        "docs/triage/README.md no longer says the repository has no GitHub remote; it says the notes were written before the GitHub remote existed and remain the record",
+        "dotnet build MimVnaRetrieval.sln and dotnet test MimVnaRetrieval.sln pass"
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "task-01",
+      "task-02",
+      "task-03",
+      "task-04"
+    ],
+    [
+      "task-05"
+    ]
+  ],
+  "metadata": {
+    "created": "2026-12-05",
+    "spec": "docs/specs/2026-12-05-docs-deferred-followups.md",
+    "profile": "project-profile.yml",
+    "target_branch": "main",
+    "notes": "Profile says target master; the repository's default branch is main. No src/ changes. No advisor tool in this session.",
+    "plan_review": "Fresh-context Opus plan review: 8 findings applied (G4-9 corpus .txt and text-fenced examples, task-05 PhiScan entry point, csproj already links, cross-project build criteria, GitInfo.Resolve seam, raw-HTML anchors, dotted generic args). No advisor tool in this session."
+  }
+}

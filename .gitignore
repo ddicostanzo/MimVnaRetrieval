@@ -1,0 +1,28 @@
+# Build output
+bin/
+obj/
+publish/
+*.user
+.vs/
+
+# Runtime data and secrets: never commit (PHI / credentials)
+*.mimjob
+!examples/*.mimjob
+*.errors.txt
+*.requests.csv
+*.series.csv
+*.bin
+appsettings.*.json
+!appsettings.json
+Inbox/
+Processing/
+Completed/
+Rejected/
+Secrets/
+
+# Per-session scope file and /dev tooling state
+SCOPE.md
+.dev-worktrees.json
+
+# DocsBuilder output
+artifacts/

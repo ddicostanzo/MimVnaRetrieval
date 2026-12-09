@@ -1,0 +1,1005 @@
+using System.Data;
+using Dapper;
+using Microsoft.Data.SqlClient;
+
+namespace MimVnaRetrieval;
+
+/// <summary>Values of mvr.Job.Status (VARCHAR(32), limited by CK_Job_Status in 002_hardening.sql). The stored text is the upper-case form of each name.</summary>
+public static class JobStatus
+{
+    /// <summary>
+    /// Job status text stored in mvr.Job.Status. VALIDATED: accepted by intake, nothing submitted yet. RUNNING: the first transfer
+    /// was claimed (set by SetJobRunningAsync). COMPLETED: every request is terminal with no FAILED or REVIEW_REQUIRED request.
+    /// COMPLETED_WITH_ISSUES: finished with at least one FAILED or REVIEW_REQUIRED request. CANCELLED: cancelled by an operator.
+    /// </summary>
+    public const string Validated = "VALIDATED", Running = "RUNNING", Completed = "COMPLETED",
+                        CompletedWithIssues = "COMPLETED_WITH_ISSUES", Cancelled = "CANCELLED";
+}
+
+/// <summary>Values of mvr.Request.Status (VARCHAR(32), limited by CK_Request_Status in 002_hardening.sql).</summary>
+public static class RequestStatus
+{
+    /// <summary>
+    /// Request status text stored in mvr.Request.Status. PENDING: waiting for retrieval and selection. COPYING: series chosen and
+    /// copy transfers queued. COMPLETED: all copies finished. NO_MATCH: no series matched. REVIEW_REQUIRED: selection could not
+    /// decide automatically. FAILED: retrieval or copy failed. CANCELLED: the job was cancelled first.
+    /// COMPLETED, NO_MATCH, REVIEW_REQUIRED, FAILED and CANCELLED are terminal.
+    /// </summary>
+    public const string Pending = "PENDING", Copying = "COPYING", Completed = "COMPLETED", NoMatch = "NO_MATCH",
+                        Review = "REVIEW_REQUIRED", Failed = "FAILED", Cancelled = "CANCELLED";
+}
+
+/// <summary>Values of mvr.Transfer.Status (VARCHAR(16), limited by CK_Transfer_Status in 002_hardening.sql), plus the terminal set.</summary>
+public static class TransferStatus
+{
+    /// <summary>
+    /// Transfer status text stored in mvr.Transfer.Status. PENDING: waiting to be submitted (possibly until NextAttemptAt).
+    /// UNKNOWN: claimed and being sent, or sent with an uncertain outcome; needs reconciliation. SUBMITTED: MIM returned a job ID.
+    /// FINISHED: the MIM job finished. NO_SERIES: MIM found nothing to transfer. FAILED: gave up. CANCELLED: cancelled before submission.
+    /// </summary>
+    public const string Pending = "PENDING", Unknown = "UNKNOWN", Submitted = "SUBMITTED", Finished = "FINISHED",
+                        NoSeries = "NO_SERIES", Failed = "FAILED", Cancelled = "CANCELLED";
+    /// <summary>Statuses a transfer never leaves: FINISHED, NO_SERIES, FAILED and CANCELLED.</summary>
+    public static readonly string[] Terminal = { Finished, NoSeries, Failed, Cancelled };
+}
+
+// ---- Row types (Dapper) ----------------------------------------------------------------------
+
+/// <summary>A row of mvr.Job as read by Dapper (SELECT *). Property names equal column names; columns without a property here (Description, Protocol, SourceFileSha256, StagingName, StagingLocationJson) are ignored.</summary>
+public sealed class JobRecord
+{
+    /// <summary>mvr.Job.JobId: identity key.</summary>
+    public long JobId { get; set; }
+    /// <summary>mvr.Job.JobName: the --job-name from the file (NVARCHAR(64)).</summary>
+    public string JobName { get; set; } = "";
+    /// <summary>mvr.Job.Owner: the --owner text from the file (NVARCHAR(128)); supplied by the submitter, not an authenticated identity.</summary>
+    public string Owner { get; set; } = "";
+    /// <summary>mvr.Job.ProcessingFilePath: path of the job file in the Processing folder; replaced by the archive path once results are written.</summary>
+    public string ProcessingFilePath { get; set; } = "";
+    /// <summary>mvr.Job.SourceFileName: the original file name.</summary>
+    public string SourceFileName { get; set; } = "";
+    /// <summary>mvr.Job.SourceName: the --source reference as written in the file (AE title or GUID).</summary>
+    public string SourceName { get; set; } = "";
+    /// <summary>mvr.Job.SourceLocationJson: the resolved source <see cref="DataLocation"/> as JSON.</summary>
+    public string SourceLocationJson { get; set; } = "";
+    /// <summary>mvr.Job.StagingListJson: the resolved staging patient list <see cref="DataLocation"/> as JSON; the search location of copy transfers.</summary>
+    public string StagingListJson { get; set; } = "";
+    /// <summary>mvr.Job.DestinationName: the --destination reference as written in the file.</summary>
+    public string DestinationName { get; set; } = "";
+    /// <summary>mvr.Job.DestinationJson: the resolved destination <see cref="DataLocation"/> as JSON, stored without its uniqueId (see ResolvedLocations.CopyDestination).</summary>
+    public string DestinationJson { get; set; } = "";
+    /// <summary>mvr.Job.FinalOperation: COPY or MOVE (CK_Job_FinalOp); the type of copy transfers. Defaults to COPY.</summary>
+    public string FinalOperation { get; set; } = "COPY";
+    /// <summary>mvr.Job.WindowDays: days either side of each reference date that studies are searched.</summary>
+    public int WindowDays { get; set; }
+    /// <summary>mvr.Job.Modalities: the requested modality codes, comma separated (NVARCHAR(128)).</summary>
+    public string Modalities { get; set; } = "";
+    /// <summary>mvr.Job.ExcludeSeries: series-description terms to exclude, semicolon separated; null when none.</summary>
+    public string? ExcludeSeries { get; set; }
+    /// <summary>mvr.Job.SelectionRule: the --selection rule name (VARCHAR(32)).</summary>
+    public string SelectionRule { get; set; } = "";
+    /// <summary>mvr.Job.MaxConcurrent: per-job cap on active RETRIEVE transfers; null means only the global cap applies.</summary>
+    public int? MaxConcurrent { get; set; }
+    /// <summary>mvr.Job.RequestCount: number of request rows created for the job.</summary>
+    public int RequestCount { get; set; }
+    /// <summary>mvr.Job.Status: one of <see cref="JobStatus"/>.</summary>
+    public string Status { get; set; } = "";
+    /// <summary>mvr.Job.CancelRequested: true once an operator asked for cancellation; stops new submissions.</summary>
+    public bool CancelRequested { get; set; }
+    /// <summary>mvr.Job.ResultsWritten: true once the result files have been written for the finished job.</summary>
+    public bool ResultsWritten { get; set; }
+    /// <summary>mvr.Job.CreatedAt: when intake stored the job (database default).</summary>
+    public DateTimeOffset CreatedAt { get; set; }
+    /// <summary>mvr.Job.StartedAt: when the job first became RUNNING; null before that.</summary>
+    public DateTimeOffset? StartedAt { get; set; }
+    /// <summary>mvr.Job.CompletedAt: when the job reached a final status; null while active.</summary>
+    public DateTimeOffset? CompletedAt { get; set; }
+}
+
+/// <summary>A row of mvr.Request as read by Dapper (SELECT *): one line of the job file. The UpdatedAt column has no property and is ignored.</summary>
+public sealed class RequestRecord
+{
+    /// <summary>mvr.Request.RequestPk: identity key.</summary>
+    public long RequestPk { get; set; }
+    /// <summary>mvr.Request.JobId: owning job.</summary>
+    public long JobId { get; set; }
+    /// <summary>mvr.Request.RequestId: the request_id from the file; unique within the job.</summary>
+    public string RequestId { get; set; } = "";
+    /// <summary>mvr.Request.LineNumber: line in the submitted file.</summary>
+    public int LineNumber { get; set; }
+    /// <summary>mvr.Request.Mrn: the patient's MRN (PHI), used as the PatientId filter.</summary>
+    public string Mrn { get; set; } = "";
+    /// <summary>mvr.Request.ReferenceDate: the date the window is centred on.</summary>
+    public DateTime ReferenceDate { get; set; }
+    /// <summary>mvr.Request.WindowStart: ReferenceDate minus the job's WindowDays (inclusive).</summary>
+    public DateTime WindowStart { get; set; }
+    /// <summary>mvr.Request.WindowEnd: ReferenceDate plus the job's WindowDays (inclusive).</summary>
+    public DateTime WindowEnd { get; set; }
+    /// <summary>mvr.Request.StudyDescriptionContains: optional text the study description must contain; null for no filter.</summary>
+    public string? StudyDescriptionContains { get; set; }
+    /// <summary>mvr.Request.Comment: free text from the file; null when blank.</summary>
+    public string? Comment { get; set; }
+    /// <summary>mvr.Request.Status: one of <see cref="RequestStatus"/>.</summary>
+    public string Status { get; set; } = "";
+    /// <summary>mvr.Request.MatchedStudyCount: studies inside the window; null until selection has run.</summary>
+    public int? MatchedStudyCount { get; set; }
+    /// <summary>mvr.Request.SelectedSeriesCount: series chosen for copying; null until selection has run.</summary>
+    public int? SelectedSeriesCount { get; set; }
+    /// <summary>mvr.Request.Message: explanation shown in the results (review reason, failure text); null when none.</summary>
+    public string? Message { get; set; }
+}
+
+/// <summary>A row of mvr.Transfer as read by Dapper (SELECT *): one POST /transfer to MIM. Columns without a property (LastCheckedAt, CompletedAt, SeriesCount, CreatedAt) are ignored.</summary>
+public sealed class TransferRecord
+{
+    /// <summary>mvr.Transfer.TransferId: identity key.</summary>
+    public long TransferId { get; set; }
+    /// <summary>mvr.Transfer.JobId: owning job.</summary>
+    public long JobId { get; set; }
+    /// <summary>mvr.Transfer.Kind: RETRIEVE (VNA to MIM receiver) or COPY (staging list to destination list).</summary>
+    public string Kind { get; set; } = "";
+    /// <summary>mvr.Transfer.RequestPk: the request a COPY serves; null for RETRIEVE (linked through mvr.RequestRetrieval).</summary>
+    public long? RequestPk { get; set; }
+    /// <summary>mvr.Transfer.Mrn: the patient's MRN (PHI) the transfer concerns.</summary>
+    public string? Mrn { get; set; }
+    /// <summary>mvr.Transfer.Modality: modality code of a RETRIEVE; null for COPY.</summary>
+    public string? Modality { get; set; }
+    /// <summary>mvr.Transfer.WindowStart: first study date of a RETRIEVE (merged window); null for COPY.</summary>
+    public DateTime? WindowStart { get; set; }
+    /// <summary>mvr.Transfer.WindowEnd: last study date of a RETRIEVE; null for COPY.</summary>
+    public DateTime? WindowEnd { get; set; }
+    /// <summary>mvr.Transfer.Status: one of <see cref="TransferStatus"/>.</summary>
+    public string Status { get; set; } = "";
+    /// <summary>mvr.Transfer.PayloadJson: the exact POST /transfer body, resent unchanged on every attempt.</summary>
+    public string PayloadJson { get; set; } = "";
+    /// <summary>mvr.Transfer.ExpectedSeriesCount: number of series a COPY should move; null for RETRIEVE.</summary>
+    public int? ExpectedSeriesCount { get; set; }
+    /// <summary>mvr.Transfer.Attempts: submissions begun; incremented by BeginSubmitAsync and decremented when a submission is reverted.</summary>
+    public int Attempts { get; set; }
+    /// <summary>Identifies the current submission claim (set by BeginSubmit); later transitions must present it.</summary>
+    public Guid? ClaimToken { get; set; }
+    /// <summary>mvr.Transfer.NextAttemptAt: earliest time a PENDING transfer may be submitted; null means now.</summary>
+    public DateTimeOffset? NextAttemptAt { get; set; }
+    /// <summary>mvr.Transfer.SubmittedAt: when the latest submission began (set before the HTTP call).</summary>
+    public DateTimeOffset? SubmittedAt { get; set; }
+    /// <summary>mvr.Transfer.MimJobId: first MIM job ID returned (VARCHAR(64), unique when set); null until SUBMITTED.</summary>
+    public string? MimJobId { get; set; }
+    /// <summary>mvr.Transfer.AdditionalMimJobIds: further job IDs from the same submission, comma separated; null when there is only one.</summary>
+    public string? AdditionalMimJobIds { get; set; }
+    /// <summary>mvr.Transfer.MimStatus: last MIM job status seen while polling (text, may join several statuses).</summary>
+    public string? MimStatus { get; set; }
+    /// <summary>mvr.Transfer.FailureReason: last error or retry reason; null when none.</summary>
+    public string? FailureReason { get; set; }
+}
+
+/// <summary>A row of mvr.RetrievedSeries: a series MIM reported for a finished RETRIEVE transfer. Also the input of selection.</summary>
+public sealed class SeriesRecord
+{
+    /// <summary>mvr.RetrievedSeries.TransferId: the RETRIEVE transfer that brought the series in. Set by SaveRetrievedSeriesAsync.</summary>
+    public long TransferId { get; set; }
+    /// <summary>mvr.RetrievedSeries.SeriesInstanceUid: DICOM series UID; with TransferId the primary key.</summary>
+    public string SeriesInstanceUid { get; set; } = "";
+    /// <summary>mvr.RetrievedSeries.StudyInstanceUid: DICOM study UID; null if MIM omitted it.</summary>
+    public string? StudyInstanceUid { get; set; }
+    /// <summary>mvr.RetrievedSeries.StudyDate: calendar date of the study; null if unknown.</summary>
+    public DateTime? StudyDate { get; set; }
+    /// <summary>mvr.RetrievedSeries.StudyDateTime: study timestamp text as MIM wrote it (VARCHAR(40)); null if unknown.</summary>
+    public string? StudyDateTime { get; set; }
+    /// <summary>mvr.RetrievedSeries.Modality: DICOM modality code.</summary>
+    public string? Modality { get; set; }
+    /// <summary>mvr.RetrievedSeries.StudyDescription: DICOM study description.</summary>
+    public string? StudyDescription { get; set; }
+    /// <summary>mvr.RetrievedSeries.SeriesDescription: DICOM series description.</summary>
+    public string? SeriesDescription { get; set; }
+    /// <summary>mvr.RetrievedSeries.PatientId: the patient ID MIM reported (the MRN; PHI).</summary>
+    public string? PatientId { get; set; }
+}
+
+/// <summary>A transfer's Status and FailureReason columns, for queries that only need the state of related transfers.</summary>
+public sealed class StatusReason
+{
+    /// <summary>mvr.Transfer.Status text.</summary>
+    public string Status { get; set; } = "";
+    /// <summary>mvr.Transfer.FailureReason; null when none.</summary>
+    public string? FailureReason { get; set; }
+}
+
+/// <summary>A series UID with the COPY transfer queued for it (columns of mvr.RequestSeries).</summary>
+public sealed class UidTransfer
+{
+    /// <summary>mvr.RequestSeries.SeriesInstanceUid.</summary>
+    public string SeriesInstanceUid { get; set; } = "";
+    /// <summary>mvr.RequestSeries.CopyTransferId: the COPY transfer that moves the series.</summary>
+    public long CopyTransferId { get; set; }
+}
+
+/// <summary>Values for the INSERT INTO mvr.Job done by <see cref="Repository.CreateJobAsync"/>. Status is always VALIDATED and the other columns take their defaults. Properties map to the same-named columns.</summary>
+public sealed class NewJob
+{
+    /// <summary>mvr.Job.JobName.</summary>
+    public string JobName { get; set; } = "";
+    /// <summary>mvr.Job.Owner.</summary>
+    public string Owner { get; set; } = "";
+    /// <summary>mvr.Job.Description (NVARCHAR(512)); null when absent.</summary>
+    public string? Description { get; set; }
+    /// <summary>mvr.Job.Protocol (NVARCHAR(64)), such as an IRB or project number; null when absent.</summary>
+    public string? Protocol { get; set; }
+    /// <summary>mvr.Job.SourceFileName.</summary>
+    public string SourceFileName { get; set; } = "";
+    /// <summary>mvr.Job.ProcessingFilePath.</summary>
+    public string ProcessingFilePath { get; set; } = "";
+    /// <summary>mvr.Job.SourceFileSha256: hex SHA-256 of the submitted file (CHAR(64)); unique, so a duplicate file cannot create a second job.</summary>
+    public string SourceFileSha256 { get; set; } = "";
+    /// <summary>mvr.Job.SourceName: the --source reference as written in the file.</summary>
+    public string SourceName { get; set; } = "";
+    /// <summary>mvr.Job.SourceLocationJson.</summary>
+    public string SourceLocationJson { get; set; } = "";
+    /// <summary>mvr.Job.StagingName: the --staging-ae reference as written in the file.</summary>
+    public string StagingName { get; set; } = "";
+    /// <summary>mvr.Job.StagingLocationJson: the resolved staging receiver as JSON.</summary>
+    public string StagingLocationJson { get; set; } = "";
+    /// <summary>mvr.Job.StagingListName: the --staging-list reference as written in the file.</summary>
+    public string StagingListName { get; set; } = "";
+    /// <summary>mvr.Job.StagingListJson.</summary>
+    public string StagingListJson { get; set; } = "";
+    /// <summary>mvr.Job.DestinationName: the --destination reference as written in the file.</summary>
+    public string DestinationName { get; set; } = "";
+    /// <summary>mvr.Job.DestinationJson.</summary>
+    public string DestinationJson { get; set; } = "";
+    /// <summary>mvr.Job.FinalOperation: COPY or MOVE. Defaults to COPY.</summary>
+    public string FinalOperation { get; set; } = "COPY";
+    /// <summary>mvr.Job.WindowDays.</summary>
+    public int WindowDays { get; set; }
+    /// <summary>mvr.Job.Modalities: comma separated.</summary>
+    public string Modalities { get; set; } = "";
+    /// <summary>mvr.Job.ExcludeSeries: semicolon separated; null when none.</summary>
+    public string? ExcludeSeries { get; set; }
+    /// <summary>mvr.Job.SelectionRule.</summary>
+    public string SelectionRule { get; set; } = "";
+    /// <summary>mvr.Job.MaxConcurrent; null for no per-job cap.</summary>
+    public int? MaxConcurrent { get; set; }
+    /// <summary>mvr.Job.RequestCount.</summary>
+    public int RequestCount { get; set; }
+}
+
+/// <summary>
+/// One RETRIEVE transfer to create for a job: a patient, a modality and a (merged) study-date window, which can serve several requests.
+/// Stored as an mvr.Transfer row (Kind RETRIEVE) plus one mvr.RequestRetrieval row per request id.
+/// </summary>
+/// <param name="Mrn">The patient's MRN (PHI).</param>
+/// <param name="Modality">DICOM modality code to retrieve.</param>
+/// <param name="WindowStart">First study date, inclusive.</param>
+/// <param name="WindowEnd">Last study date, inclusive.</param>
+/// <param name="PayloadJson">The POST /transfer body to send, already serialized.</param>
+/// <param name="RequestIds">The job's request ids (mvr.Request.RequestId) this retrieval serves.</param>
+public sealed record NewRetrieval(string Mrn, string Modality, DateTime WindowStart, DateTime WindowEnd, string PayloadJson, IReadOnlyList<string> RequestIds);
+
+/// <summary>
+/// One COPY transfer to create for a request: a batch of selected series sent in a single POST /transfer. Stored as an
+/// mvr.Transfer row (Kind COPY) that the request's mvr.RequestSeries rows point to.
+/// </summary>
+/// <param name="SeriesUids">SeriesInstanceUIDs in the batch; their count is the transfer's expected series count.</param>
+/// <param name="PayloadJson">The POST /transfer body to send, already serialized.</param>
+public sealed record NewCopy(IReadOnlyList<string> SeriesUids, string PayloadJson);
+
+/// <summary>Per-request outcome read for the results file: selected columns of mvr.Request, one row per request.</summary>
+public sealed class ResultRow
+{
+    /// <summary>mvr.Request.RequestId.</summary>
+    public string RequestId { get; set; } = "";
+    /// <summary>mvr.Request.LineNumber.</summary>
+    public int LineNumber { get; set; }
+    /// <summary>mvr.Request.ReferenceDate.</summary>
+    public DateTime ReferenceDate { get; set; }
+    /// <summary>mvr.Request.WindowStart.</summary>
+    public DateTime WindowStart { get; set; }
+    /// <summary>mvr.Request.WindowEnd.</summary>
+    public DateTime WindowEnd { get; set; }
+    /// <summary>mvr.Request.Status: one of <see cref="RequestStatus"/>.</summary>
+    public string Status { get; set; } = "";
+    /// <summary>mvr.Request.MatchedStudyCount; null if selection never ran.</summary>
+    public int? MatchedStudyCount { get; set; }
+    /// <summary>mvr.Request.SelectedSeriesCount; null if selection never ran.</summary>
+    public int? SelectedSeriesCount { get; set; }
+    /// <summary>mvr.Request.Message; null when none.</summary>
+    public string? Message { get; set; }
+}
+
+/// <summary>One series considered for a request, read for the series manifest: mvr.RequestSeries joined to mvr.Request and, through CopyTransferId, to mvr.Transfer.</summary>
+public sealed class ManifestRow
+{
+    /// <summary>mvr.Request.RequestId of the owning request.</summary>
+    public string RequestId { get; set; } = "";
+    /// <summary>mvr.RequestSeries.StudyDate.</summary>
+    public DateTime? StudyDate { get; set; }
+    /// <summary>mvr.RequestSeries.StudyInstanceUid.</summary>
+    public string? StudyInstanceUid { get; set; }
+    /// <summary>mvr.RequestSeries.SeriesInstanceUid.</summary>
+    public string SeriesInstanceUid { get; set; } = "";
+    /// <summary>mvr.RequestSeries.Modality.</summary>
+    public string? Modality { get; set; }
+    /// <summary>mvr.RequestSeries.StudyDescription.</summary>
+    public string? StudyDescription { get; set; }
+    /// <summary>mvr.RequestSeries.SeriesDescription.</summary>
+    public string? SeriesDescription { get; set; }
+    /// <summary>mvr.RequestSeries.Selected: true when selection chose the series for copying.</summary>
+    public bool Selected { get; set; }
+    /// <summary>mvr.RequestSeries.Reason: selection reason code for including or skipping the series.</summary>
+    public string Reason { get; set; } = "";
+    /// <summary>Status of the COPY transfer (mvr.Transfer.Status via CopyTransferId); null when the series was not selected.</summary>
+    public string? CopyStatus { get; set; }
+    /// <summary>MimJobId of that COPY transfer (mvr.Transfer.MimJobId); null until it is submitted.</summary>
+    public string? CopyMimJobId { get; set; }
+}
+
+// ---- Repository ------------------------------------------------------------------------------
+
+/// <summary>All SQL access to the mvr schema (Dapper over SqlClient), one short connection per call. Transfer submission transitions (BeginSubmit, MarkSubmitted, MarkTerminal, Requeue, RevertSubmit) are compare-and-swap on the current status and claim token, so a stale or racing engine cannot overwrite newer state; job and request updates documented as unconditional are not guarded.</summary>
+public sealed class Repository
+{
+    private readonly string _cs;
+    private static readonly string[] ActiveTransfer = { TransferStatus.Submitted, TransferStatus.Unknown };
+    private static readonly string[] TerminalRequest =
+        { RequestStatus.Completed, RequestStatus.NoMatch, RequestStatus.Review, RequestStatus.Failed, RequestStatus.Cancelled };
+
+    /// <summary>Reads the connection string.</summary>
+    /// <param name="config">Configuration holding ConnectionStrings:MimVna.</param>
+    /// <exception cref="System.InvalidOperationException">The connection string is not configured.</exception>
+    public Repository(IConfiguration config)
+    {
+        _cs = config.GetConnectionString("MimVna")
+              ?? throw new InvalidOperationException("ConnectionStrings:MimVna is not configured.");
+    }
+
+    private async Task<SqlConnection> OpenAsync(CancellationToken ct)
+    {
+        var cn = new SqlConnection(_cs);
+        await cn.OpenAsync(ct);
+        return cn;
+    }
+
+    /// <summary>
+    /// A VARCHAR parameter. Dapper sends .NET strings as NVARCHAR; comparing that with a VARCHAR/CHAR column converts the
+    /// column side and can turn an index seek into a scan. Use for lookups on Status, Kind, SHA-256 and MIM job IDs.
+    /// </summary>
+    private static DbString Ansi(string? value, int length) => new() { Value = value, IsAnsi = true, Length = length };
+
+    private static DbString[] Ansi(IEnumerable<string> values, int length) => values.Select(v => Ansi(v, length)).ToArray();
+
+    private static CommandDefinition Cmd(string sql, object? p, CancellationToken ct, IDbTransaction? tx = null) =>
+        new(sql, p, tx, cancellationToken: ct);
+
+    // ---- Jobs ------------------------------------------------------------------------------
+
+    /// <summary>Looks up a job by the SHA-256 of its file, to detect a file that was already submitted.</summary>
+    /// <param name="sha256">Hex SHA-256 of the file (matched against mvr.Job.SourceFileSha256).</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The existing job id, or null when no job has that hash.</returns>
+    public async Task<long?> FindJobByHashAsync(string sha256, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<long?>(Cmd("SELECT JobId FROM mvr.Job WHERE SourceFileSha256 = @sha256", new { sha256 = Ansi(sha256, 64) }, ct));
+    }
+
+    /// <summary>Checks whether a job already records this Processing path (mvr.Job.ProcessingFilePath).</summary>
+    /// <param name="path">Full path of the file in the Processing folder.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when a job row exists for the path.</returns>
+    public async Task<bool> IsProcessingFileRegisteredAsync(string path, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd("SELECT COUNT(1) FROM mvr.Job WHERE ProcessingFilePath = @path", new { path }, ct)) > 0;
+    }
+
+    /// <summary>
+    /// Creates a job in one transaction: the mvr.Job row (Status VALIDATED), an mvr.Request row per file row (status PENDING,
+    /// window = reference date +/- windowDays), an mvr.Transfer row per retrieval (RETRIEVE, PENDING) and the mvr.RequestRetrieval
+    /// links. All or nothing.
+    /// </summary>
+    /// <param name="job">Job column values.</param>
+    /// <param name="rows">Parsed file rows, one request each.</param>
+    /// <param name="windowDays">Days either side of each reference date; sets each request's WindowStart and WindowEnd.</param>
+    /// <param name="retrievals">Retrieval transfers to create; each lists the request ids it serves, which must appear in <paramref name="rows"/>.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The new JobId.</returns>
+    /// <exception cref="System.Collections.Generic.KeyNotFoundException">A retrieval names a request id that is not in <paramref name="rows"/>; the transaction is rolled back.</exception>
+    public async Task<long> CreateJobAsync(NewJob job, IReadOnlyList<JobRow> rows, int windowDays,
+                                           IReadOnlyList<NewRetrieval> retrievals, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+
+        var jobId = await cn.ExecuteScalarAsync<long>(Cmd(@"
+INSERT INTO mvr.Job (JobName, Owner, Description, Protocol, SourceFileName, ProcessingFilePath, SourceFileSha256,
+    SourceName, SourceLocationJson, StagingName, StagingLocationJson, StagingListName, StagingListJson,
+    DestinationName, DestinationJson, FinalOperation, WindowDays, Modalities, ExcludeSeries, SelectionRule,
+    MaxConcurrent, RequestCount, Status)
+OUTPUT INSERTED.JobId
+VALUES (@JobName, @Owner, @Description, @Protocol, @SourceFileName, @ProcessingFilePath, @SourceFileSha256,
+    @SourceName, @SourceLocationJson, @StagingName, @StagingLocationJson, @StagingListName, @StagingListJson,
+    @DestinationName, @DestinationJson, @FinalOperation, @WindowDays, @Modalities, @ExcludeSeries, @SelectionRule,
+    @MaxConcurrent, @RequestCount, 'VALIDATED');", job, ct, tx));
+
+        var pkByRequestId = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        foreach (var r in rows)
+        {
+            var pk = await cn.ExecuteScalarAsync<long>(Cmd(@"
+INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd,
+    StudyDescriptionContains, Comment, Status)
+OUTPUT INSERTED.RequestPk
+VALUES (@JobId, @RequestId, @LineNumber, @Mrn, @ReferenceDate, @WindowStart, @WindowEnd,
+    @StudyDescriptionContains, @Comment, 'PENDING');",
+                new
+                {
+                    JobId = jobId, r.RequestId, r.LineNumber, r.Mrn, r.ReferenceDate,
+                    WindowStart = r.ReferenceDate.AddDays(-windowDays),
+                    WindowEnd = r.ReferenceDate.AddDays(windowDays),
+                    r.StudyDescriptionContains, r.Comment
+                }, ct, tx));
+            pkByRequestId[r.RequestId] = pk;
+        }
+
+        foreach (var ret in retrievals)
+        {
+            var transferId = await cn.ExecuteScalarAsync<long>(Cmd(@"
+INSERT INTO mvr.Transfer (JobId, Kind, Mrn, Modality, WindowStart, WindowEnd, Status, PayloadJson)
+OUTPUT INSERTED.TransferId
+VALUES (@JobId, 'RETRIEVE', @Mrn, @Modality, @WindowStart, @WindowEnd, 'PENDING', @PayloadJson);",
+                new { JobId = jobId, ret.Mrn, ret.Modality, ret.WindowStart, ret.WindowEnd, ret.PayloadJson }, ct, tx));
+
+            foreach (var rid in ret.RequestIds)
+                await cn.ExecuteAsync(Cmd("INSERT INTO mvr.RequestRetrieval (RequestPk, TransferId) VALUES (@pk, @transferId);",
+                    new { pk = pkByRequestId[rid], transferId }, ct, tx));
+        }
+
+        await tx.CommitAsync(ct);
+        return jobId;
+    }
+
+    /// <summary>Reads one job.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The job, or null when it does not exist.</returns>
+    public async Task<JobRecord?> GetJobAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.QuerySingleOrDefaultAsync<JobRecord>(Cmd("SELECT * FROM mvr.Job WHERE JobId = @jobId", new { jobId }, ct));
+    }
+
+    /// <summary>Reads all jobs whose status is in a set.</summary>
+    /// <param name="statuses">Values of <see cref="JobStatus"/>.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Matching jobs ordered by JobId.</returns>
+    public async Task<List<JobRecord>> GetJobsByStatusAsync(IEnumerable<string> statuses, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<JobRecord>(Cmd("SELECT * FROM mvr.Job WHERE Status IN @statuses ORDER BY JobId", new { statuses = Ansi(statuses, 32) }, ct))).ToList();
+    }
+
+    /// <summary>Reads finished jobs (COMPLETED, COMPLETED_WITH_ISSUES or CANCELLED) whose result files have not been written yet (ResultsWritten = 0).</summary>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The jobs still owed result files.</returns>
+    public async Task<List<JobRecord>> GetJobsNeedingResultsAsync(CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<JobRecord>(Cmd(@"
+SELECT * FROM mvr.Job WHERE ResultsWritten = 0 AND Status IN ('COMPLETED','COMPLETED_WITH_ISSUES','CANCELLED')", null, ct))).ToList();
+    }
+
+    /// <summary>Marks a VALIDATED job RUNNING and sets StartedAt if empty. Does nothing for a job in any other status.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task SetJobRunningAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Job SET Status = 'RUNNING', StartedAt = COALESCE(StartedAt, SYSDATETIMEOFFSET())
+WHERE JobId = @jobId AND Status = 'VALIDATED'", new { jobId }, ct));
+    }
+
+    /// <summary>Sets a job's final status and CompletedAt. Unconditional: there is no check of the current status.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="status">A final <see cref="JobStatus"/> value (COMPLETED or COMPLETED_WITH_ISSUES).</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task CompleteJobAsync(long jobId, string status, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd("UPDATE mvr.Job SET Status = @status, CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId",
+            new { jobId, status }, ct));
+    }
+
+    /// <summary>Sets mvr.Job.ResultsWritten and, when given, replaces ProcessingFilePath (the file moved when it was archived).</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="newProcessingPath">New file path, or null to keep the stored one.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task MarkResultsWrittenAsync(long jobId, string? newProcessingPath, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Job SET ResultsWritten = 1, ProcessingFilePath = COALESCE(@newProcessingPath, ProcessingFilePath)
+WHERE JobId = @jobId", new { jobId, newProcessingPath }, ct));
+    }
+
+    /// <summary>
+    /// Flags an active job for cancellation and records who asked, in one statement. Returns 1 if the job was active.
+    /// Operators need UPDATE on mvr.Job and INSERT on mvr.AuditEvent.
+    /// </summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="requestedBy">Who asked (account name); truncated to 256 characters.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>1 when the job was VALIDATED or RUNNING and is now flagged (an audit row is written); 0 when not found or already final.</returns>
+    public async Task<int> RequestCancelAsync(long jobId, string requestedBy, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(@"
+UPDATE mvr.Job SET CancelRequested = 1 WHERE JobId = @jobId AND Status IN ('VALIDATED','RUNNING');
+DECLARE @n INT = @@ROWCOUNT;
+IF @n = 1
+    INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'CANCEL_REQUESTED', N'Requested by ' + @requestedBy);
+SELECT @n;", new { jobId, requestedBy = MimAssistantClient.Truncate(requestedBy, 256) }, ct));
+    }
+
+    /// <summary>Cancels everything not yet sent to MIM. Already-submitted MIM jobs keep running (the API has no cancel).</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <remarks>
+    /// One transaction: PENDING transfers become CANCELLED, PENDING and COPYING requests become CANCELLED, and the job becomes
+    /// CANCELLED. Transfers already UNKNOWN or SUBMITTED are left as they are. The job update has no status guard.
+    /// </remarks>
+    public async Task CancelJobWorkAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET(), FailureReason = N'Cancelled before submission.'
+WHERE JobId = @jobId AND Status = 'PENDING';
+UPDATE mvr.Request SET Status = 'CANCELLED', Message = N'Job cancelled.', UpdatedAt = SYSDATETIMEOFFSET()
+WHERE JobId = @jobId AND Status IN ('PENDING','COPYING');
+UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId;", new { jobId }, ct, tx));
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>Counts a job's requests that are not yet terminal (not COMPLETED, NO_MATCH, REVIEW_REQUIRED, FAILED or CANCELLED).</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The number of open requests; 0 means the job can be completed.</returns>
+    public async Task<int> CountOpenRequestsAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(
+            "SELECT COUNT(1) FROM mvr.Request WHERE JobId = @jobId AND Status NOT IN @terminal",
+            new { jobId, terminal = Ansi(TerminalRequest, 32) }, ct));
+    }
+
+    /// <summary>Counts a job's requests per status.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Status text to count; statuses with no requests are absent.</returns>
+    public async Task<Dictionary<string, int>> GetRequestStatusCountsAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        var rows = await cn.QueryAsync<(string Status, int N)>(Cmd(
+            "SELECT Status, COUNT(1) AS N FROM mvr.Request WHERE JobId = @jobId GROUP BY Status", new { jobId }, ct));
+        return rows.ToDictionary(r => r.Status, r => r.N);
+    }
+
+    // ---- Transfers ---------------------------------------------------------------------------
+
+    /// <summary>Counts transfers of one kind that are in flight (SUBMITTED or UNKNOWN), across all jobs. Used to enforce the global concurrency cap.</summary>
+    /// <param name="kind">RETRIEVE or COPY.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The number of in-flight transfers.</returns>
+    public async Task<int> CountActiveTransfersAsync(string kind, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(
+            "SELECT COUNT(1) FROM mvr.Transfer WHERE Kind = @kind AND Status IN @active", new { kind = Ansi(kind, 16), active = Ansi(ActiveTransfer, 16) }, ct));
+    }
+
+    /// <summary>Counts in-flight (SUBMITTED or UNKNOWN) transfers of one kind, grouped by job.</summary>
+    /// <param name="kind">RETRIEVE or COPY.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Job id to count; jobs with none are absent.</returns>
+    public async Task<Dictionary<long, int>> CountActiveTransfersByJobAsync(string kind, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        var rows = await cn.QueryAsync<(long JobId, int N)>(Cmd(
+            "SELECT JobId, COUNT(1) AS N FROM mvr.Transfer WHERE Kind = @kind AND Status IN @active GROUP BY JobId",
+            new { kind = Ansi(kind, 16), active = Ansi(ActiveTransfer, 16) }, ct));
+        return rows.ToDictionary(r => r.JobId, r => r.N);
+    }
+
+    /// <summary>Counts a job's in-flight (SUBMITTED or UNKNOWN) transfers of any kind.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The number of in-flight transfers.</returns>
+    public async Task<int> CountActiveTransfersForJobAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(
+            "SELECT COUNT(1) FROM mvr.Transfer WHERE JobId = @jobId AND Status IN @active", new { jobId, active = Ansi(ActiveTransfer, 16) }, ct));
+    }
+
+    /// <summary>
+    /// Reads PENDING transfers of a kind that may be submitted now: NextAttemptAt empty or past, and the job VALIDATED or RUNNING
+    /// with no cancel request. Oldest job and transfer first.
+    /// </summary>
+    /// <param name="kind">RETRIEVE or COPY.</param>
+    /// <param name="top">Maximum rows to return.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The due transfers, ordered by JobId then TransferId.</returns>
+    public async Task<List<TransferRecord>> GetDuePendingTransfersAsync(string kind, int top, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<TransferRecord>(Cmd(@"
+SELECT TOP (@top) t.*
+FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
+WHERE t.Kind = @kind AND t.Status = 'PENDING'
+  AND (t.NextAttemptAt IS NULL OR t.NextAttemptAt <= SYSDATETIMEOFFSET())
+  AND j.Status IN ('VALIDATED','RUNNING') AND j.CancelRequested = 0
+ORDER BY t.JobId, t.TransferId", new { kind = Ansi(kind, 16), top }, ct))).ToList();
+    }
+
+    /// <summary>Reads all transfers with a status (for example SUBMITTED to poll, or UNKNOWN to reconcile).</summary>
+    /// <param name="status">A <see cref="TransferStatus"/> value.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Matching transfers ordered by TransferId.</returns>
+    public async Task<List<TransferRecord>> GetTransfersByStatusAsync(string status, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<TransferRecord>(Cmd(
+            "SELECT * FROM mvr.Transfer WHERE Status = @status ORDER BY TransferId", new { status = Ansi(status, 16) }, ct))).ToList();
+    }
+
+    /// <summary>
+    /// Records the attempt BEFORE the HTTP call, so a crash mid-call leaves the row UNKNOWN (reconciled, never blindly resent).
+    /// Compare-and-swap: only a PENDING transfer whose job has no cancel request is claimed. The claim fails when the row
+    /// was already claimed (e.g. by another engine instance working from a stale list) or cancelled; the caller must then
+    /// NOT submit it.
+    /// Returns the new claim token, or null when not claimed. Every later transition of this submission passes the token,
+    /// so an instance holding an older claim (UNKNOWN -> PENDING -> re-claimed) cannot overwrite the newer one.
+    /// </summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The new claim token, or null when the transfer was not claimed and must not be submitted.</returns>
+    public async Task<Guid?> BeginSubmitAsync(long transferId, CancellationToken ct)
+    {
+        var claim = Guid.NewGuid();
+        await using var cn = await OpenAsync(ct);
+        var n = await cn.ExecuteAsync(Cmd(@"
+UPDATE t SET Status = 'UNKNOWN', Attempts = t.Attempts + 1, SubmittedAt = SYSDATETIMEOFFSET(), ClaimToken = @claim,
+    NextAttemptAt = NULL, MimJobId = NULL, AdditionalMimJobIds = NULL, MimStatus = NULL
+FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
+WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested = 0", new { transferId, claim }, ct));
+        return n == 1 ? claim : null;
+    }
+
+    /// <summary>Undo BeginSubmit when the request certainly never reached MIM (token or auth failure, or 429 throttling). Does not consume an attempt.</summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">The token from <see cref="BeginSubmitAsync"/>; the update only applies while the row is UNKNOWN with this token.</param>
+    /// <param name="nextAttemptAt">Earliest time to submit again (the engine's submit pause).</param>
+    /// <param name="reason">Stored in FailureReason.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <remarks>Sets the row back to PENDING and decrements Attempts (not below 0). Does nothing if the claim no longer matches.</remarks>
+    public async Task RevertSubmitAsync(long transferId, Guid? claim, DateTimeOffset nextAttemptAt, string reason, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'PENDING', Attempts = CASE WHEN Attempts > 0 THEN Attempts - 1 ELSE 0 END,
+    SubmittedAt = NULL, NextAttemptAt = @nextAttemptAt, FailureReason = @reason
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct));
+    }
+
+    /// <summary>UNKNOWN -> SUBMITTED. Returns false if the row is no longer UNKNOWN (a stale writer).</summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token from <see cref="BeginSubmitAsync"/>; must still match.</param>
+    /// <param name="mimJobId">First MIM job ID.</param>
+    /// <param name="additional">Further job IDs, comma separated, or null.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the row was UNKNOWN with this claim and is now SUBMITTED (FailureReason cleared); false for a stale writer.</returns>
+    /// <remarks>The unique index on MimJobId makes the update throw if another transfer already holds that job ID.</remarks>
+    public async Task<bool> MarkSubmittedAsync(long transferId, Guid? claim, string mimJobId, string? additional, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, mimJobId, additional }, ct)) == 1;
+    }
+
+    /// <summary>Records the MIM job status seen on a poll and sets LastCheckedAt. Unconditional: no status or claim check.</summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="mimStatus">MIM status text seen; stored as MimStatus.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task MarkCheckedAsync(long transferId, string? mimStatus, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(
+            "UPDATE mvr.Transfer SET MimStatus = @mimStatus, LastCheckedAt = SYSDATETIMEOFFSET() WHERE TransferId = @transferId",
+            new { transferId, mimStatus }, ct));
+    }
+
+    /// <summary>
+    /// In-flight (UNKNOWN or SUBMITTED) -> terminal. Never overwrites a PENDING or already-terminal row.
+    /// Returns false if the row was not in flight (a stale writer).
+    /// </summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token the caller holds (from <see cref="BeginSubmitAsync"/>); must match the row's token.</param>
+    /// <param name="status">The final <see cref="TransferStatus"/> (FINISHED, NO_SERIES or FAILED).</param>
+    /// <param name="mimStatus">MIM status to store; null keeps the stored MimStatus.</param>
+    /// <param name="seriesCount">Series moved or found, stored as SeriesCount; null when unknown.</param>
+    /// <param name="failure">Reason text, truncated to 2000 characters; null for none.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the row was UNKNOWN or SUBMITTED with this claim and is now terminal (CompletedAt and LastCheckedAt set); false for a stale writer.</returns>
+    public async Task<bool> MarkTerminalAsync(long transferId, Guid? claim, string status, string? mimStatus, int? seriesCount, string? failure, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = @status, MimStatus = COALESCE(@mimStatus, MimStatus), SeriesCount = @seriesCount,
+    FailureReason = @failure, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, status, mimStatus, seriesCount, failure = MimAssistantClient.Truncate(failure, 2000) }, ct)) == 1;
+    }
+
+    /// <summary>UNKNOWN -> PENDING for a later retry. Returns false if the row is no longer UNKNOWN (a stale writer).</summary>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token from <see cref="BeginSubmitAsync"/>; must still match.</param>
+    /// <param name="nextAttemptAt">Earliest time to submit again.</param>
+    /// <param name="reason">Stored in FailureReason.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the row was UNKNOWN with this claim and is PENDING again; false for a stale writer. Attempts is not reduced.</returns>
+    public async Task<bool> RequeueAsync(long transferId, Guid? claim, DateTimeOffset nextAttemptAt, string reason, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'PENDING', NextAttemptAt = @nextAttemptAt, FailureReason = @reason
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct)) == 1;
+    }
+
+    /// <summary>Checks whether any transfer already holds a MIM job ID, as MimJobId or inside the comma-separated AdditionalMimJobIds.</summary>
+    /// <param name="mimJobId">MIM job ID to look for.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when a transfer already records the ID.</returns>
+    public async Task<bool> IsMimJobIdKnownAsync(string mimJobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(@"
+SELECT COUNT(1) FROM mvr.Transfer
+WHERE MimJobId = @mimJobId OR ',' + COALESCE(AdditionalMimJobIds, '') + ',' LIKE '%,' + @mimJobId + ',%'",
+            new { mimJobId = Ansi(mimJobId, 64) }, ct)) > 0;
+    }
+
+    /// <summary>Stores the series MIM reported for a finished retrieval, in one transaction. A series already stored for the transfer is skipped, so repeating the call is safe.</summary>
+    /// <param name="transferId">The RETRIEVE transfer; also written into each record's TransferId.</param>
+    /// <param name="series">Series to insert into mvr.RetrievedSeries.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task SaveRetrievedSeriesAsync(long transferId, IEnumerable<SeriesRecord> series, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        foreach (var s in series)
+        {
+            s.TransferId = transferId;
+            await cn.ExecuteAsync(Cmd(@"
+IF NOT EXISTS (SELECT 1 FROM mvr.RetrievedSeries WHERE TransferId = @TransferId AND SeriesInstanceUid = @SeriesInstanceUid)
+INSERT INTO mvr.RetrievedSeries (TransferId, SeriesInstanceUid, StudyInstanceUid, StudyDate, StudyDateTime, Modality,
+    StudyDescription, SeriesDescription, PatientId)
+VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDateTime, @Modality,
+    @StudyDescription, @SeriesDescription, @PatientId);", s, ct, tx));
+        }
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>Reads the distinct series UIDs that a COPY transfer is meant to move (mvr.RequestSeries.CopyTransferId).</summary>
+    /// <param name="copyTransferId">The COPY transfer.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The expected SeriesInstanceUIDs.</returns>
+    public async Task<List<string>> GetExpectedCopyUidsAsync(long copyTransferId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<string>(Cmd(
+            "SELECT DISTINCT SeriesInstanceUid FROM mvr.RequestSeries WHERE CopyTransferId = @copyTransferId",
+            new { copyTransferId }, ct))).ToList();
+    }
+
+    // ---- Requests / selection ----------------------------------------------------------------
+
+    /// <summary>
+    /// Reads PENDING requests whose retrievals have all ended (each linked transfer is FINISHED, NO_SERIES, FAILED or CANCELLED) and
+    /// whose job is VALIDATED or RUNNING without a cancel request. A request with no linked retrieval also counts as ready.
+    /// </summary>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The requests ready for selection, ordered by job and line number.</returns>
+    public async Task<List<RequestRecord>> GetRequestsReadyForSelectionAsync(CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<RequestRecord>(Cmd(@"
+SELECT r.*
+FROM mvr.Request r JOIN mvr.Job j ON j.JobId = r.JobId
+WHERE r.Status = 'PENDING' AND j.Status IN ('VALIDATED','RUNNING') AND j.CancelRequested = 0
+  AND NOT EXISTS (SELECT 1 FROM mvr.RequestRetrieval rr JOIN mvr.Transfer t ON t.TransferId = rr.TransferId
+                  WHERE rr.RequestPk = r.RequestPk AND t.Status NOT IN ('FINISHED','NO_SERIES','FAILED','CANCELLED'))
+ORDER BY r.JobId, r.LineNumber", null, ct))).ToList();
+    }
+
+    /// <summary>Reads the status and failure reason of each retrieval transfer linked to a request.</summary>
+    /// <param name="requestPk">mvr.Request.RequestPk.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>One entry per linked RETRIEVE transfer.</returns>
+    public async Task<List<StatusReason>> GetRetrievalStatesForRequestAsync(long requestPk, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<StatusReason>(Cmd(@"
+SELECT t.Status, t.FailureReason FROM mvr.RequestRetrieval rr JOIN mvr.Transfer t ON t.TransferId = rr.TransferId
+WHERE rr.RequestPk = @requestPk", new { requestPk }, ct))).ToList();
+    }
+
+    /// <summary>Reads the retrieved series available to a request, through its linked retrieval transfers.</summary>
+    /// <param name="requestPk">mvr.Request.RequestPk.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Series from mvr.RetrievedSeries; the same series can appear more than once when several retrievals overlap.</returns>
+    public async Task<List<SeriesRecord>> GetSeriesForRequestAsync(long requestPk, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<SeriesRecord>(Cmd(@"
+SELECT s.* FROM mvr.RetrievedSeries s JOIN mvr.RequestRetrieval rr ON rr.TransferId = s.TransferId
+WHERE rr.RequestPk = @requestPk", new { requestPk }, ct))).ToList();
+    }
+
+    /// <summary>
+    /// Finds series of a job that already have a COPY transfer that has not failed or been cancelled, so selection does not queue
+    /// the same series again.
+    /// </summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Series UID to the COPY transfer id; when a UID appears more than once an arbitrary one of its transfers wins (the query has no ORDER BY).</returns>
+    public async Task<Dictionary<string, long>> GetQueuedCopyUidsAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        var rows = await cn.QueryAsync<UidTransfer>(Cmd(@"
+SELECT rs.SeriesInstanceUid, rs.CopyTransferId
+FROM mvr.RequestSeries rs JOIN mvr.Transfer t ON t.TransferId = rs.CopyTransferId
+WHERE t.JobId = @jobId AND t.Status NOT IN ('FAILED','CANCELLED')", new { jobId }, ct));
+        var map = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (var r in rows) map.TryAdd(r.SeriesInstanceUid, r.CopyTransferId);
+        return map;
+    }
+
+    /// <summary>
+    /// Saves the result of selecting series for one request, in one transaction: inserts a COPY transfer (PENDING) per new copy, one
+    /// mvr.RequestSeries row per decision (skipped if already stored), and sets the request's Status, Message, MatchedStudyCount and
+    /// SelectedSeriesCount. The request update has no status guard.
+    /// </summary>
+    /// <param name="request">The request being decided.</param>
+    /// <param name="outcome">The selection result: new request status, message, matched study count and per-series decisions.</param>
+    /// <param name="newCopies">COPY transfers to create for selected series not yet queued.</param>
+    /// <param name="alreadyQueued">Series UID to existing COPY transfer id, so already-queued series point at their existing transfer.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task SaveSelectionAsync(RequestRecord request, SelectionOutcome outcome, IReadOnlyList<NewCopy> newCopies,
+                                         IReadOnlyDictionary<string, long> alreadyQueued, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+
+        var transferByUid = new Dictionary<string, long>(alreadyQueued, StringComparer.Ordinal);
+        foreach (var copy in newCopies)
+        {
+            var transferId = await cn.ExecuteScalarAsync<long>(Cmd(@"
+INSERT INTO mvr.Transfer (JobId, Kind, RequestPk, Mrn, Status, PayloadJson, ExpectedSeriesCount)
+OUTPUT INSERTED.TransferId
+VALUES (@JobId, 'COPY', @RequestPk, @Mrn, 'PENDING', @PayloadJson, @Expected);",
+                new { request.JobId, request.RequestPk, request.Mrn, copy.PayloadJson, Expected = copy.SeriesUids.Count }, ct, tx));
+            foreach (var uid in copy.SeriesUids) transferByUid[uid] = transferId;
+        }
+
+        foreach (var d in outcome.Decisions)
+        {
+            long? copyId = d.Selected && transferByUid.TryGetValue(d.Series.SeriesInstanceUid, out var id) ? id : null;
+            await cn.ExecuteAsync(Cmd(@"
+IF NOT EXISTS (SELECT 1 FROM mvr.RequestSeries WHERE RequestPk = @RequestPk AND SeriesInstanceUid = @SeriesInstanceUid)
+INSERT INTO mvr.RequestSeries (RequestPk, SeriesInstanceUid, StudyInstanceUid, StudyDate, Modality, StudyDescription,
+    SeriesDescription, Selected, Reason, CopyTransferId)
+VALUES (@RequestPk, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @Modality, @StudyDescription,
+    @SeriesDescription, @Selected, @Reason, @CopyTransferId);",
+                new
+                {
+                    request.RequestPk, d.Series.SeriesInstanceUid, d.Series.StudyInstanceUid, d.Series.StudyDate,
+                    d.Series.Modality, d.Series.StudyDescription, d.Series.SeriesDescription,
+                    d.Selected, d.Reason, CopyTransferId = copyId
+                }, ct, tx));
+        }
+
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Status = @Status, Message = @Message, MatchedStudyCount = @Matched,
+    SelectedSeriesCount = @Selected, UpdatedAt = SYSDATETIMEOFFSET()
+WHERE RequestPk = @RequestPk",
+            new
+            {
+                request.RequestPk, outcome.Status, outcome.Message, Matched = outcome.MatchedStudies,
+                Selected = outcome.Decisions.Count(x => x.Selected)
+            }, ct, tx));
+
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>Sets a request's status and message and stamps UpdatedAt. Unconditional: no check of the current status.</summary>
+    /// <param name="requestPk">mvr.Request.RequestPk.</param>
+    /// <param name="status">A <see cref="RequestStatus"/> value.</param>
+    /// <param name="message">Explanation, truncated to 1000 characters; null clears it.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task SetRequestStatusAsync(long requestPk, string status, string? message, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Status = @status, Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
+            new { requestPk, status, message = MimAssistantClient.Truncate(message, 1000) }, ct));
+    }
+
+    /// <summary>Reads all requests with a status.</summary>
+    /// <param name="status">A <see cref="RequestStatus"/> value.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Matching requests ordered by RequestPk.</returns>
+    public async Task<List<RequestRecord>> GetRequestsByStatusAsync(string status, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<RequestRecord>(Cmd("SELECT * FROM mvr.Request WHERE Status = @status ORDER BY RequestPk", new { status = Ansi(status, 32) }, ct))).ToList();
+    }
+
+    /// <summary>Reads the status and failure reason of each distinct COPY transfer queued for a request's series.</summary>
+    /// <param name="requestPk">mvr.Request.RequestPk.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>One entry per COPY transfer.</returns>
+    public async Task<List<StatusReason>> GetCopyStatesForRequestAsync(long requestPk, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<StatusReason>(Cmd(@"
+SELECT t.Status, t.FailureReason
+FROM mvr.Transfer t
+WHERE t.TransferId IN (SELECT DISTINCT CopyTransferId FROM mvr.RequestSeries WHERE RequestPk = @requestPk AND CopyTransferId IS NOT NULL)",
+            new { requestPk }, ct))).ToList();
+    }
+
+    // ---- Results & audit ---------------------------------------------------------------------
+
+    /// <summary>Reads a job's requests for the results file.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>One row per request, ordered by line number.</returns>
+    public async Task<List<ResultRow>> GetResultRowsAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<ResultRow>(Cmd(@"
+SELECT RequestId, LineNumber, ReferenceDate, WindowStart, WindowEnd, Status, MatchedStudyCount, SelectedSeriesCount, Message
+FROM mvr.Request WHERE JobId = @jobId ORDER BY LineNumber", new { jobId }, ct))).ToList();
+    }
+
+    /// <summary>Reads every series considered for a job's requests, with the status of its COPY transfer, for the series manifest.</summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>Rows ordered by request line number, study date, study UID and series description.</returns>
+    public async Task<List<ManifestRow>> GetManifestRowsAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<ManifestRow>(Cmd(@"
+SELECT r.RequestId, rs.StudyDate, rs.StudyInstanceUid, rs.SeriesInstanceUid, rs.Modality, rs.StudyDescription,
+       rs.SeriesDescription, rs.Selected, rs.Reason, t.Status AS CopyStatus, t.MimJobId AS CopyMimJobId
+FROM mvr.RequestSeries rs
+JOIN mvr.Request r ON r.RequestPk = rs.RequestPk
+LEFT JOIN mvr.Transfer t ON t.TransferId = rs.CopyTransferId
+WHERE r.JobId = @jobId
+ORDER BY r.LineNumber, rs.StudyDate, rs.StudyInstanceUid, rs.SeriesDescription", new { jobId }, ct))).ToList();
+    }
+
+    /// <summary>Appends a row to mvr.AuditEvent.</summary>
+    /// <param name="jobId">Related job, or null.</param>
+    /// <param name="transferId">Related transfer, or null.</param>
+    /// <param name="eventType">Event code (VARCHAR(64)), for example JOB_COMPLETED or TRANSFER_REJECTED.</param>
+    /// <param name="detail">Free text, truncated to 2000 characters; null for none.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task AuditAsync(long? jobId, long? transferId, string eventType, string? detail, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, @eventType, @detail)",
+            new { jobId, transferId, eventType, detail = MimAssistantClient.Truncate(detail, 2000) }, ct));
+    }
+}

@@ -1,0 +1,19 @@
+#!MIMJOB v1
+#
+# Worked example 1: the closest MR study to each reference date.
+# The MRNs are made-up SYNTH values. Replace them with your own.
+#
+#MIM --job-name=Closest-MR-Example
+#MIM --owner=your-username
+#MIM --protocol=IRB-REPLACE-ME
+#MIM --description=One MR study per request: the one closest to the reference date
+#MIM --destination=Temp Patient List
+#MIM --modalities=MR
+#MIM --window-days=30
+#MIM --selection=CLOSEST_STUDY
+#MIM --exclude-series=localizer;Screen Save
+#
+request_id,mrn,reference_date,study_description_contains,comment
+CMR-001,SYNTH0001,2025-03-12,,baseline MRI
+CMR-002,SYNTH0002,2025-06-30,BRAIN,only brain studies
+CMR-003,SYNTH0003,2024-11-05,,

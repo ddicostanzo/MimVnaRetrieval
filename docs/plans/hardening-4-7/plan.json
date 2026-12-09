@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "tasks": [
+    {
+      "id": "task-01",
+      "title": "#4 XmlDocCoverage.Blank: verbatim-before-raw and interpolation holes",
+      "depends_on": [],
+      "files": [
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs"
+      ],
+      "file_ops": {
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverage.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/XmlDocs/XmlDocCoverageRuleTests.cs": "modify"
+      },
+      "test_approach": "Rule tests go through TypesDeclaredIn over SampleAssembly, with fixture sources in four-quote raw literals. Phantom payloads are placed as a field initializer in a namespace-level SampleAssembly type, so the current code exposes a matching type. Each test is red first on behaviour, then Blank is fixed.",
+      "criteria": [
+        "Spec AC1: `@\"\"\"abc\"` (and `$@\"\"\"...\"`, `@$\"\"\"...\"`) followed by a SampleAssembly class declaration on a later line: the class is found. Red before the fix.",
+        "Spec AC2: `$\"{(x ? \"} class <SampleType> {\" : \"b\")}\"`, placed as a field initializer in a namespace-level SampleAssembly type: <SampleType> is not reported. Red before the fix.",
+        "Spec AC3: nested `$\"{$\"{y}\" + \"} class <SampleType> {\"}\"` and verbatim interpolated `$@\"{(x ? \"} class <SampleType> {\" : \"b\")}\"` are not reported, and a real declaration after each literal is still found. Red before the fix.",
+        "Inside a `$@\"` hole, `\"\"` is an empty string literal; outside holes it is an escaped quote. `$@\"say \"\"hi\"\" {(x ? \"\" : \"} class <SampleType> {\")}\"` is not reported, and a later real declaration is found.",
+        "A newline inside a hole does not end the literal. Outside holes, a non-verbatim `$\"` still ends at a newline, as today. Guard: `$\"{(c == '\"' ? \"} class <SampleType> {\" : \"\")}\"` (char literal inside a hole) is not reported.",
+        "Spec AC4 (guard): `{{ class <SampleType> }}` text inside `$\"...\"` is not reported.",
+        "Spec AC5 (guard): the existing raw-string tests (`\"\"\"...\"\"\"`, `$\"\"\"...\"\"\"`) stay green.",
+        "Spec AC6 (guard): TypesDeclaredIn_over_all_real_source_files_finds_every_handwritten_non_delegate_type stays green.",
+        "Malformed or unterminated literals never throw. They are blanked to the end of the line or input, as today.",
+        "XmlDocCoverage.cs stays standard-library-only (it is compile-linked into DocsBuilder.Tests), TypeIsChecked is not renamed, and DocsBuilder.Tests builds and passes."
+      ]
+    },
+    {
+      "id": "task-02",
+      "title": "#5 PhiScan: Excel-quoted directive before header, CountMrnColumns, docs-scan sanity",
+      "depends_on": [],
+      "files": [
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs"
+      ],
+      "file_ops": {
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScan.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/Docs/PhiScanTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs": "modify"
+      },
+      "test_approach": "PhiScanTests use in-memory synthetic fixtures. mrn is a middle header cell, with values like NOTSYNTHA; mrn is the first column only for AC9b. Assertions match the 'mrn column value' message. First add a stub CountMrnColumns that returns an empty dictionary, so AC10 and AC11 fail on behaviour rather than on compile. Then extend the docs scan test with per-file contributor assertions.",
+      "criteria": [
+        "Spec AC7: `.mimjob` text with `\"#MIM --modalities=MR,CT\",,`, then a header with mrn, then a non-SYNTH row, yields one 'mrn column value' violation. The same holds in a fenced csv markdown block. Red before the fix.",
+        "Spec AC8 (guard): header `request_id,mrn,\"#note\"` is still the header.",
+        "Spec AC9 (guard): the data row `R1,\"#NOTSYNTHA\",2026-01-01` under a middle mrn column is flagged.",
+        "Spec AC9b (guard): with header `mrn,request_id,reference_date`, the data row `\"#NOTSYNTHA\",R1,2026-01-01` is flagged. The quoted-# skip applies only before the header.",
+        "Spec AC10: CountMrnColumns(IEnumerable<KeyValuePair<string,string>>) returns Dictionary<string,int> keyed by display name. Every IsScanned file has a key, with 0 when it has no mrn column. Non-scanned names are left out, and duplicate names are summed. Only ScanMrnColumn blocks count (a job or csv file, a fenced block in BlockLanguages, an HTML <pre> block); markdown pipe tables never count. Expected values: 0 for no mrn header; 1 for a job file with an mrn header, including one after the quoted directive; 2 for a markdown file with two mrn-headed fenced blocks; 0 for a .md file whose only mrn column is in a pipe table; HTML counts each <pre> block. Red on behaviour before the fix.",
+        "CountMrnColumnsInFiles(IEnumerable<string> paths, string? displayRoot = null) mirrors ScanFiles, with names relative to displayRoot and '/' separators.",
+        "Spec AC11: the docs scan test (displayRoot = Root) asserts these counts are each >= 1: the key `docs/templates/job-template.csv`, the key `examples/closest-mr-study.mimjob`, and at least one key matching `docs/**/*.md`.",
+        "CountMrnColumns and ScanMrnColumn share one header-finding routine.",
+        "CountMrnColumns never throws on content: empty text, an unterminated fence and an unclosed <pre> all return counts.",
+        "Spec AC12 (guard): PhiScan.cs still compiles in DocsBuilder.Tests (standard libraries only), and the Scan, ScanFiles and ScanText signatures are unchanged.",
+        "Spec AC13 (guard): the docs PHI scan and the built-site PHI scan report 0 violations.",
+        "The PhiScan class summary documents the quoted-directive header rule.",
+        "Fixtures use synthetic values only, and ~/.claude/hooks/pre-commit.sh passes."
+      ]
+    },
+    {
+      "id": "task-03",
+      "title": "#7 Swap rollback never deletes in place; W1-6 lock comment; delete seam and leftover reporting",
+      "depends_on": [],
+      "files": [
+        "tools/DocsBuilder/SiteBuilder.cs",
+        "tests/DocsBuilder.Tests/SwapTests.cs"
+      ],
+      "file_ops": {
+        "tools/DocsBuilder/SiteBuilder.cs": "modify",
+        "tests/DocsBuilder.Tests/SwapTests.cs": "modify"
+      },
+      "test_approach": "SwapTests use temp dirs and the move and delete seams. The cannot-restore test gets a two-file new site (index.html locked, plus other.html) and absorbs the old in-place-delete test. A recording delete seam proves that no live path is deleted, and also lets a discard delete fail.",
+      "criteria": [
+        "Spec AC17: the second site's move fails, the placed first site cannot be moved aside, and index.html in it is held open; the new first site holds index.html and other.html. Swap throws SwapRestoreException. The first site's live folder still has both new files, the second site is restored to old, and the message names the first site's live path and its .old- path. Red before the fix.",
+        "Failed_move_aside_of_a_placed_site_is_deleted_in_place_and_the_old_site_is_restored is merged into the AC17 test (sanctioned by the spec's #6 W1-6 decision).",
+        "A placed site that cannot be moved aside is always listed in SwapRestoreException, as `{live} (left as the new site; the previous copy is at {aside})`, or as `{live} (left as the new site; there was no previous copy)` when it had none. Test: outDir has no user site, the move-aside of the placed user site fails, and the move of staff fails. Expect SwapRestoreException naming the user live path.",
+        "Every directory delete inside Swap (the -new discard and the parked .old- cleanup) goes through `delete`, which defaults to `d => { if (Directory.Exists(d)) Directory.Delete(d, true); }`. Failures deleting .old- after a successful swap stay silent, as today.",
+        "Spec AC18: with a recording delete seam, in the restore, cannot-move-aside and success scenarios, Swap never deletes a path equal to a live site path.",
+        "Leftover reporting: when a -new discard delete fails, the suffix is exactly `; the discarded new site could not be deleted: ` followed by the -new paths joined with `, `. If the old output was otherwise fully restored and the original failure is IOException or UnauthorizedAccessException, Swap throws a plain IOException whose message is failure.Message + suffix and whose InnerException is the original failure. For SwapRestoreException, the suffix goes after the not-restored list. Red before the fix.",
+        "R2-5 limits only the leftover reporting. If the original failure is not IOException or UnauthorizedAccessException, -new leftovers are not reported: the same exception instance is rethrown when every site is restored, and today's SwapRestoreException is thrown otherwise. Test: the move seam throws InvalidOperationException on staff and the delete seam fails on -new; Assert.Same on the original exception.",
+        "Swap gains an optional `Action<string>? delete = null` parameter after `move`. The seam is a parameter, never a mutable static (follow [[mutable-static-test-seam-races-parallel-collections]]).",
+        "Spec AC14: the cannot-restore test's comment says the lock is there to prove no in-place delete happens, and that it relies on Windows share semantics for a file opened without FileShare.Delete (net10.0-windows).",
+        "Spec AC19 (guard): Failed_move_of_the_second_site_restores_the_old_output and Successful_swap_... stay green, and Build still sets PreviousOutputIntact = false on SwapRestoreException.",
+        "Spec AC20: the Swap XML doc and the rollback comment describe the new behaviour."
+      ]
+    },
+    {
+      "id": "task-04",
+      "title": "#6 W1-7: GitInfoTests in a non-parallel xUnit collection",
+      "depends_on": [],
+      "files": [
+        "tests/DocsBuilder.Tests/GitInfoTests.cs"
+      ],
+      "file_ops": {
+        "tests/DocsBuilder.Tests/GitInfoTests.cs": "modify"
+      },
+      "test_approach": "The reflection test GitInfoTests_run_in_a_non_parallel_collection reads GitInfoTests' [Collection] attribute, finds the [CollectionDefinition] with that name in the test assembly, and asserts DisableParallelization = true. It is red before the attributes are added.",
+      "criteria": [
+        "Spec AC15: GitInfoTests.cs contains `[CollectionDefinition(\"GitInfo serial\", DisableParallelization = true)] public sealed class GitInfoSerialCollection { }`, and GitInfoTests carries `[Collection(\"GitInfo serial\")]`. This is verified by the reflection test GitInfoTests_run_in_a_non_parallel_collection, which is red before the change.",
+        "Every DocsBuilder.Tests test that writes files into the current or app directory is in GitInfoTests (grep check, per [[xunit-process-global-env-var-parallel-flake]]).",
+        "All existing GitInfoTests stay green."
+      ]
+    },
+    {
+      "id": "task-05",
+      "title": "Integration verification: full build and both test projects",
+      "depends_on": [
+        "task-01",
+        "task-02",
+        "task-03",
+        "task-04"
+      ],
+      "files": [
+        "docs/plans/hardening-4-7/findings.md"
+      ],
+      "file_ops": {
+        "docs/plans/hardening-4-7/findings.md": "create"
+      },
+      "test_approach": "Run `dotnet build MimVnaRetrieval.sln` and `dotnet test MimVnaRetrieval.sln` (LocalDB) on the integrated branch, then record the counts in findings.md.",
+      "criteria": [
+        "Spec AC21: the build is clean. DocsBuilder.Tests has at least 274 tests and MimVnaRetrieval.Tests at least 230, all passing.",
+        "Nothing under src/ changed: `git diff --stat main -- src` is empty.",
+        "~/.claude/hooks/pre-commit.sh passes on the integrated branch."
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "task-01",
+      "task-02",
+      "task-03",
+      "task-04"
+    ],
+    [
+      "task-05"
+    ]
+  ],
+  "metadata": {
+    "created": "2026-12-07",
+    "spec": "docs/specs/2026-12-07-hardening-4-7.md",
+    "profile": "project-profile.yml",
+    "target_branch": "main",
+    "issues": [
+      4,
+      5,
+      6,
+      7
+    ],
+    "orchestrator_actions": [
+      "Spec AC22: file a new hardening issue for the PhiScan prose-block case (Step 2.9 deferred filing)",
+      "Close #4-#7 after auto-merge (user-approved)"
+    ],
+    "vault_guardrails": [
+      "[[mutable-static-test-seam-races-parallel-collections]] -> task-03 seam criterion",
+      "[[xunit-process-global-env-var-parallel-flake]] -> task-04 grep criterion"
+    ],
+    "plan_review": "Round 1 (opus): 4 BLOCKING, 7 WARNING, 2 NOTE, all applied as criteria. Lenses: scope and engineering. Design was skipped (no UI), and DX was skipped (test-only helper with one in-repo consumer).",
+    "amendments": [
+      "2026-12-07 /dev continue, PR #8 review F1 (user decision): the task-02 quoted-# pre-header skip applies only to a line with no mrn cell; a line with an mrn cell is always the header. Spec decision #5 CR2-1 amended. Test: A_header_whose_quoted_first_cell_starts_with_a_hash_is_still_the_header_when_it_has_an_mrn_cell."
+    ]
+  }
+}

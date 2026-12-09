@@ -1,0 +1,6 @@
+#!MIMJOB v1
+#MIM --job-name=Corpus
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+request_id,mrn,reference_date,study_description_contains,comment

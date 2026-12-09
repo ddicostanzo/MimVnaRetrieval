@@ -1,0 +1,19 @@
+#!MIMJOB v1
+#
+# Worked example 2: every CT study inside a short window around each reference date.
+# The MRNs are made-up SYNTH values. Replace them with your own.
+#
+#MIM --job-name=All-CT-Example
+#MIM --owner=your-username
+#MIM --protocol=IRB-REPLACE-ME
+#MIM --description=All CT studies within 7 days either side of the reference date
+#MIM --destination=Temp Patient List
+#MIM --modalities=CT
+#MIM --window-days=7
+#MIM --selection=ALL_MATCHES
+#MIM --on-row-error=skip
+#
+request_id,mrn,reference_date,study_description_contains,comment
+CT-001,SYNTH0004,2025-02-10,,simulation CT
+CT-002,SYNTH0005,2025-05-21,CHEST,chest studies only
+CT-003,SYNTH0006,2024-09-14,,

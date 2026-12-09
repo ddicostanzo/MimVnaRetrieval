@@ -1,0 +1,289 @@
+{
+  "pages": [
+    {
+      "source": "README.md",
+      "output": "readme.html",
+      "title": "Documentation hub",
+      "section": "Hub",
+      "order": 5,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/index.md",
+      "output": "index.html",
+      "title": "Overview",
+      "section": "Submitters",
+      "order": 10,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/submitter-guide.md",
+      "output": "submitter-guide.html",
+      "title": "Writing a job file",
+      "section": "Submitters",
+      "order": 20,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/examples.md",
+      "output": "examples.html",
+      "title": "Worked examples",
+      "section": "Submitters",
+      "order": 30,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/results.md",
+      "output": "results.html",
+      "title": "Reading the results",
+      "section": "Submitters",
+      "order": 40,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/faq.md",
+      "output": "faq.html",
+      "title": "FAQ and common errors",
+      "section": "Submitters",
+      "order": 50,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/how-it-works.md",
+      "output": "how-it-works.html",
+      "title": "How it works",
+      "section": "Submitters",
+      "order": 60,
+      "sites": [
+        "user",
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/operator-guide.md",
+      "output": "operator-guide.html",
+      "title": "Operator guide",
+      "section": "Staff guides",
+      "order": 110,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/process.md",
+      "output": "process.html",
+      "title": "The process in detail",
+      "section": "Staff guides",
+      "order": 120,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/architecture.md",
+      "output": "architecture.html",
+      "title": "Architecture",
+      "section": "Staff guides",
+      "order": 130,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/known-limitations.md",
+      "output": "known-limitations.html",
+      "title": "Known limitations",
+      "section": "Staff guides",
+      "order": 140,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/security.md",
+      "output": "security.html",
+      "title": "Security and PHI",
+      "section": "Staff guides",
+      "order": 150,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/guide/development.md",
+      "output": "development.html",
+      "title": "Development",
+      "section": "Staff guides",
+      "order": 160,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/review/2026-12-03-repo-review.md",
+      "output": "records/review/2026-12-03-repo-review.html",
+      "title": "Repository review, 2026-12-03",
+      "section": "Records",
+      "order": 210,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/review/2026-12-03-code-review.md",
+      "output": "records/review/2026-12-03-code-review.html",
+      "title": "Code review, 2026-12-03",
+      "section": "Records",
+      "order": 220,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/README.md",
+      "output": "records/triage/index.html",
+      "title": "Triage notes (R1 to R5)",
+      "section": "Records",
+      "order": 230,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/r1-transfer-cas.md",
+      "output": "records/triage/r1-transfer-cas.html",
+      "title": "R1: Transfer state transitions",
+      "section": "Records",
+      "order": 231,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/r2-guard-connection-leak.md",
+      "output": "records/triage/r2-guard-connection-leak.html",
+      "title": "R2: Single-instance guard connection leak",
+      "section": "Records",
+      "order": 232,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/r3-original-jobfile-exposure.md",
+      "output": "records/triage/r3-original-jobfile-exposure.html",
+      "title": "R3: Original job file exposure",
+      "section": "Records",
+      "order": 233,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/r4-deploy-script.md",
+      "output": "records/triage/r4-deploy-script.html",
+      "title": "R4: Deploy script protection",
+      "section": "Records",
+      "order": 234,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/triage/r5-intake-date-crash.md",
+      "output": "records/triage/r5-intake-date-crash.html",
+      "title": "R5: Intake date crash",
+      "section": "Records",
+      "order": 235,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/pilot/2026-12-04-pilot-run-sheet.md",
+      "output": "records/pilot/2026-12-04-pilot-run-sheet.html",
+      "title": "Pilot run sheet, 2026-12-04",
+      "section": "Records",
+      "order": 240,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
+      "source": "docs/api/README.md",
+      "output": "vendor/index.html",
+      "title": "MIM Assistant API (vendor specification)",
+      "section": "Reference",
+      "order": 300,
+      "sites": [
+        "staff"
+      ]
+    }
+  ],
+  "copies": [
+    {
+      "source": "examples/all-ct-in-window.mimjob",
+      "sites": [
+        "user",
+        "staff"
+      ],
+      "target": "downloads/all-ct-in-window.mimjob"
+    },
+    {
+      "source": "examples/brain-mri-pilot.mimjob",
+      "sites": [
+        "user",
+        "staff"
+      ],
+      "target": "downloads/brain-mri-pilot.mimjob"
+    },
+    {
+      "source": "examples/closest-mr-study.mimjob",
+      "sites": [
+        "user",
+        "staff"
+      ],
+      "target": "downloads/closest-mr-study.mimjob"
+    },
+    {
+      "source": "examples/multi-reference-patient.mimjob",
+      "sites": [
+        "user",
+        "staff"
+      ],
+      "target": "downloads/multi-reference-patient.mimjob"
+    },
+    {
+      "source": "docs/templates/job-template.csv",
+      "sites": [
+        "user",
+        "staff"
+      ],
+      "target": "downloads/job-template.csv"
+    },
+    {
+      "source": "docs/api/assistant.html",
+      "sites": [
+        "staff"
+      ],
+      "target": "vendor/assistant.html"
+    }
+  ]
+}

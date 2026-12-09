@@ -1,0 +1,19 @@
+project: MimVnaRetrieval
+stack: dotnet
+commands:
+  build: "dotnet build MimVnaRetrieval.sln"
+  test:  "dotnet test MimVnaRetrieval.sln"
+merge: squash
+branches:
+  target: main
+execution:
+  max_parallel_worktrees: 2
+compliance:
+  - name: hipaa
+    rules:
+      - "No real PHI (MRNs, names, UIDs) in docs, examples, tests or logs"
+      - "Event-log messages use job/request/MIM IDs, never MRNs"
+review:
+  - "Docs match the code: settings, statuses, reason codes, CLI commands"
+context:
+  - ".NET 10 Windows service; SQL Server schema mvr; MIM Assistant API"

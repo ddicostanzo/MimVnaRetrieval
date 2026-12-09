@@ -1,0 +1,280 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace MimVnaRetrieval.Tests;
+
+/// <summary>
+/// Engine behaviour against a real (LocalDB) database and a fake MIM Assistant API.
+/// Each test gets its own database because an engine pass processes every row in it.
+/// All identifiers are synthetic.
+/// </summary>
+public sealed class OrchestratorTests : IAsyncLifetime
+{
+    private const string Rule = "MIM Assistant API Rule Transfer (test)";
+    private readonly LocalDbFixture _db = new();
+    private readonly string _root = Directory.CreateTempSubdirectory("mvr-test-").FullName;
+    private readonly FakeMim _mim = new();
+    private string _tokenFile = "";
+
+    public async Task InitializeAsync()
+    {
+        await _db.InitializeAsync();
+        _tokenFile = Path.Combine(_root, "token.bin");
+        TokenStore.Save(_tokenFile, "synthetic-test-token-" + new string('x', 20));
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _db.DisposeAsync();
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private Orchestrator Engine(ServiceOptions? opt = null)
+    {
+        opt ??= new ServiceOptions();
+        foreach (var (name, set) in new (string, Action<string>)[]
+                 {
+                     ("Inbox", p => opt.InboxPath = p), ("Processing", p => opt.ProcessingPath = p),
+                     ("Completed", p => opt.CompletedPath = p), ("Rejected", p => opt.RejectedPath = p), ("Archive", p => opt.ArchivePath = p)
+                 })
+        {
+            var p = Path.Combine(_root, name);
+            Directory.CreateDirectory(p);
+            set(p);
+        }
+        var apiOpt = Options.Create(new MimApiOptions { TokenFile = _tokenFile, BaseUrl = "https://mim.test/api/" });
+        var repo = _db.CreateRepository();
+        var client = new MimAssistantClient(_mim, new TokenProvider(apiOpt), apiOpt, NullLogger<MimAssistantClient>.Instance);
+        var guard = new SingleInstanceGuard(
+            new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:MimVna"] = _db.ConnectionString }).Build(),
+            NullLogger<SingleInstanceGuard>.Instance);
+        return new Orchestrator(Options.Create(opt), repo,
+            client, new ResultWriter(Options.Create(opt), repo, NullLogger<ResultWriter>.Instance), guard, NullLogger<Orchestrator>.Instance);
+    }
+
+    private async Task<long> SubmittedTransferAsync(long jobId, string mimJobId)
+    {
+        var id = await _db.SeedTransferAsync(jobId, TransferStatus.Submitted);
+        await _db.ExecAsync("UPDATE mvr.Transfer SET MimJobId = @mimJobId, SubmittedAt = SYSDATETIMEOFFSET() WHERE TransferId = @id", new { mimJobId, id });
+        return id;
+    }
+
+    private async Task<long> UnknownRetrievalAsync(long jobId, int minutesAgo, int attempts = 1)
+    {
+        var id = await _db.SeedTransferAsync(jobId, TransferStatus.Unknown);
+        await _db.ExecAsync(@"UPDATE mvr.Transfer SET Mrn = 'TEST0001', Modality = 'MR', WindowStart = '2016-01-01', WindowEnd = '2016-03-01',
+            Attempts = @attempts, SubmittedAt = DATEADD(MINUTE, -@minutesAgo, SYSDATETIMEOFFSET()) WHERE TransferId = @id",
+            new { attempts, minutesAgo, id });
+        return id;
+    }
+
+    private static object History(string jobId, string status, bool withSeries, int minutesAgo = 14) => new
+    {
+        jobId,
+        ruleName = Rule,
+        status,
+        patientId = "TEST0001",
+        receivedTime = MimTime.Format(DateTimeOffset.Now.AddMinutes(-minutesAgo)),
+        sourceIdentifier = new { aeTitle = "SRCAE" },
+        series = withSeries
+            ? new[] { new Dictionary<string, string> { ["SeriesInstanceUID"] = "1.2.3." + jobId, ["StudyDateTime"] = "2016-02-01T10:00:00.000-0500", ["Modality"] = "MR" } }
+            : Array.Empty<Dictionary<string, string>>()
+    };
+
+    // M-a / M-b ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Polling_continues_past_a_transfer_whose_history_is_unreadable()
+    {
+        var job = await _db.SeedJobAsync();
+        var bad = await SubmittedTransferAsync(job, "J-BAD");
+        var ok = await SubmittedTransferAsync(job, "J-OK");
+        _mim.Get["job-history/J-BAD"] = () => (HttpStatusCode.OK, "<html>Sign in</html>");
+        _mim.Get["job-history/J-OK"] = () => (HttpStatusCode.OK, JsonSerializer.Serialize(History("J-OK", "FINISHED", withSeries: true)));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Submitted, (await _db.GetTransferAsync(bad)).Status);
+        Assert.Equal(TransferStatus.Finished, (await _db.GetTransferAsync(ok)).Status);
+    }
+
+    [Fact]
+    public async Task Polling_with_an_unreadable_token_is_deferred_not_fatal()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-1");
+        File.Delete(_tokenFile);
+
+        await Engine().PollSubmittedAsync(CancellationToken.None); // must not throw
+
+        Assert.Equal(TransferStatus.Submitted, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    // M-c / L-c ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Reconciliation_adopts_every_job_of_a_split_submission()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
+        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true), History("J-B", "FINISHED", true) };
+
+        await Engine().ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        var adopted = new[] { rec.MimJobId! }.Concat((rec.AdditionalMimJobIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)).Order();
+        Assert.Equal(new[] { "J-A", "J-B" }, adopted);
+    }
+
+    [Fact]
+    public async Task A_failed_mim_job_with_no_series_does_not_block_resubmission()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
+        _mim.RecentActivity["FAILED"] = new[] { History("J-F", "FAILED", withSeries: false) };
+
+        await Engine().ReconcileUnknownAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Pending, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    // L-d ------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task An_auth_failure_pauses_both_submission_passes()
+    {
+        var job = await _db.SeedJobAsync();
+        await _db.SeedTransferAsync(job, TransferStatus.Pending, "RETRIEVE");
+        await _db.SeedTransferAsync(job, TransferStatus.Pending, "COPY");
+        _mim.Post = () => (HttpStatusCode.Unauthorized, "");
+        var engine = Engine();
+
+        await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+        await engine.SubmitPendingAsync("COPY", 5, CancellationToken.None);
+        await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None); // next tick, still paused
+
+        Assert.Equal(1, _mim.PostCount);
+    }
+
+    // R1 gap: the single-instance lock is re-checked before every POST, not once per tick ----------
+
+    [Fact]
+    public async Task Losing_the_engine_lock_mid_pass_stops_further_submissions()
+    {
+        var job = await _db.SeedJobAsync();
+        await _db.SeedTransferAsync(job, TransferStatus.Pending, "RETRIEVE");
+        await _db.SeedTransferAsync(job, TransferStatus.Pending, "RETRIEVE");
+        Microsoft.Data.SqlClient.SqlConnection? thief = null;
+        _mim.Post = () =>
+        {
+            // While the first POST is in flight, this instance's lock session dies and another instance takes the lock.
+            using (var admin = new Microsoft.Data.SqlClient.SqlConnection(_db.ConnectionString))
+            {
+                admin.Open();
+                using var find = new Microsoft.Data.SqlClient.SqlCommand(
+                    "SELECT request_session_id FROM sys.dm_tran_locks WHERE resource_type = 'APPLICATION' AND resource_database_id = DB_ID()", admin);
+                if (find.ExecuteScalar() is int spid)
+                {
+                    using var kill = new Microsoft.Data.SqlClient.SqlCommand($"KILL {spid}", admin);
+                    kill.ExecuteNonQuery();
+                }
+            }
+            thief = new Microsoft.Data.SqlClient.SqlConnection(
+                new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(_db.ConnectionString) { Pooling = false }.ConnectionString);
+            thief.Open();
+            using var take = new Microsoft.Data.SqlClient.SqlCommand(
+                "DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = 'MimVnaRetrieval.Engine', @LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; SELECT @rc;", thief);
+            Assert.True(Convert.ToInt32(take.ExecuteScalar()) >= 0);
+            return (HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"J-" + Guid.NewGuid().ToString("N") + "\"]}");
+        };
+
+        try
+        {
+            await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+        }
+        finally
+        {
+            thief?.Dispose();
+        }
+
+        Assert.Equal(1, _mim.PostCount);
+    }
+
+    // M-d / M-i ------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_job_id_already_attached_to_another_transfer_fails_this_one_for_review()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedTransferAsync(job, "J-DUP");
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"J-DUP\"]}");
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Contains("J-DUP", rec.FailureReason);
+    }
+
+    [Fact]
+    public async Task An_overlong_job_id_is_treated_as_uncertain_instead_of_crashing_the_save()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"" + new string('j', 65) + "\"]}");
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Unknown, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    [Fact]
+    public async Task Many_job_ids_from_one_submission_are_all_stored()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        var ids = Enumerable.Range(0, 40).Select(i => Guid.NewGuid().ToString()).ToList(); // ~1.5 KB of additional IDs
+        _mim.Post = () => (HttpStatusCode.OK, JsonSerializer.Serialize(new { acknowledged = true, jobIds = ids }));
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Equal(39, rec.AdditionalMimJobIds!.Split(',').Length);
+    }
+
+    /// <summary>Routes requests by relative path; records POSTs.</summary>
+    private sealed class FakeMim : IHttpClientFactory
+    {
+        public Dictionary<string, Func<(HttpStatusCode, string)>> Get { get; } = new();
+        public Dictionary<string, object[]> RecentActivity { get; } = new();
+        public Func<(HttpStatusCode, string)> Post { get; set; } = () => (HttpStatusCode.InternalServerError, "");
+        public int PostCount;
+
+        public HttpClient CreateClient(string name) => new(new Handler(this)) { BaseAddress = new Uri("https://mim.test/api/") };
+
+        private sealed class Handler(FakeMim mim) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            {
+                var path = request.RequestUri!.AbsolutePath["/api/".Length..];
+                (HttpStatusCode Status, string Body) r;
+                if (request.Method == HttpMethod.Post) { Interlocked.Increment(ref mim.PostCount); r = mim.Post(); }
+                else if (path.StartsWith("recent-activity/", StringComparison.Ordinal))
+                {
+                    var status = path["recent-activity/".Length..];
+                    r = (HttpStatusCode.OK, JsonSerializer.Serialize(new { jobs = mim.RecentActivity.GetValueOrDefault(status, Array.Empty<object>()) }));
+                }
+                else if (mim.Get.TryGetValue(Uri.UnescapeDataString(path), out var f)) r = f();
+                else r = (HttpStatusCode.NotFound, "");
+                return Task.FromResult(new HttpResponseMessage(r.Status) { Content = new StringContent(r.Body) });
+            }
+        }
+    }
+}

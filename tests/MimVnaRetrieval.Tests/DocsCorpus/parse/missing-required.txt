@@ -1,0 +1,4 @@
+#!MIMJOB v1
+#MIM --source=OSU_RAD
+request_id,mrn,reference_date,study_description_contains,comment
+R1,SYNTH0001,2025-01-15,,ok

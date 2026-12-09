@@ -1,0 +1,12 @@
+#!MIMJOB v1
+#MIM --job-name=Corpus
+#MIM --owner=tester
+#MIM --destination=Research
+#MIM --modalities=MR
+request_id,mrn,reference_date,study_description_contains,comment
+R1,SYNTH0001,2025-01-15,,
+R2,SYNTH0002,2025-01-15,,
+R3,SYNTH0003,2025-01-15,,
+R4,SYNTH0004,2025-01-15,,
+R5,SYNTH0005,2025-01-15,,
+R6,SYNTH0006,2025-01-15,,
