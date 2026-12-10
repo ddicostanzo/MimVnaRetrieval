@@ -22,8 +22,12 @@
         "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs",
         "tests/MimVnaRetrieval.Tests/LocalDbFixture.cs"
       ],
-      "file_ops": { "src/MimVnaRetrieval/Orchestrator.cs": "modify", "src/MimVnaRetrieval/Repository.cs": "modify",
-                    "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify", "tests/MimVnaRetrieval.Tests/LocalDbFixture.cs": "modify" },
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "src/MimVnaRetrieval/Repository.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/LocalDbFixture.cs": "modify"
+      },
       "test_approach": "OrchestratorTests against LocalDB with FakeMim: cycle 1 (4 of 5 listed) is already red; cycle 2 (one UID listed twice of 2 requested) red on behaviour; cycle 3 (none listed -> FAILED) is coverage-only, shown red by a temporary mutation; also an unrequested UID in the history does not count.",
       "criteria": [
         "All FINISHED and every requested UID listed: transfer FINISHED, SeriesCount = number of requested UIDs listed, no FailureReason",
@@ -36,9 +40,17 @@
     {
       "id": "task-02",
       "title": "Carry copy warnings into the completed request's message",
-      "depends_on": ["task-01"],
-      "files": ["src/MimVnaRetrieval/Orchestrator.cs", "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs"],
-      "file_ops": { "src/MimVnaRetrieval/Orchestrator.cs": "modify", "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify" },
+      "depends_on": [
+        "task-01"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify"
+      },
       "test_approach": "OrchestratorTests: a COPYING request whose copies are all FINISHED, one with the warning, closes COMPLETED with the warning in Message (red today: message not carried).",
       "criteria": [
         "Request COMPLETED when every copy is FINISHED, including copies with a warning",
@@ -48,16 +60,48 @@
     {
       "id": "task-03",
       "title": "Document the new outcome",
-      "depends_on": ["task-01", "task-02"],
-      "files": ["docs/guide/process.md", "docs/guide/known-limitations.md", "docs/guide/operator-guide.md"],
-      "file_ops": { "docs/guide/process.md": "modify", "docs/guide/known-limitations.md": "modify", "docs/guide/operator-guide.md": "modify" },
+      "depends_on": [
+        "task-01",
+        "task-02"
+      ],
+      "files": [
+        "docs/guide/process.md",
+        "docs/guide/known-limitations.md",
+        "docs/guide/operator-guide.md",
+        "docs/guide/security.md",
+        "docs/guide/site.json",
+        "docs/triage/README.md",
+        "README.md",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs"
+      ],
+      "file_ops": {
+        "docs/guide/process.md": "modify",
+        "docs/guide/known-limitations.md": "modify",
+        "docs/guide/operator-guide.md": "modify",
+        "docs/guide/security.md": "modify",
+        "docs/guide/site.json": "modify",
+        "docs/triage/README.md": "modify",
+        "README.md": "modify",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs": "modify"
+      },
       "test_approach": "DocsBuilder.Tests (doc build and coverage) pass.",
       "criteria": [
         "process.md poll outcomes describe the UID comparison, the warning and the none-listed failure",
         "known-limitations.md verify-or-group no longer tells operators to set MaxSeriesPerCopyRequest back to 1 for this symptom; explains the warning and to verify at the destination",
-        "operator-guide troubleshooting row covers the new warning text"
+        "operator-guide troubleshooting row covers the new warning text",
+        "security.md audit table lists COPY_SERIES_UNLISTED and the new TRANSFER_FAILED case; the triage note is in the records site (site.json, triage index, README hub)"
       ]
     }
   ],
-  "groups": [["task-01"], ["task-02"], ["task-03"]]
+  "groups": [
+    [
+      "task-01"
+    ],
+    [
+      "task-02"
+    ],
+    [
+      "task-03"
+    ]
+  ]
 }

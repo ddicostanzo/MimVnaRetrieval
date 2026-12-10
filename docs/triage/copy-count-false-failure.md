@@ -48,3 +48,19 @@ series is listed, the transfer still FAILS (nothing evidences delivery).
 ## advisor
 
 No advisor tool in this session; not run.
+
+## review-loop-pass-1
+
+One `/code-review` round over the branch. Fixed:
+- BLOCKING: one copy transfer can serve several requests of a job, and its warning reached every one of them, including
+  requests whose own series were all listed. Each request now gets a warning built from its own series only.
+- A failed request now keeps the warnings from its finished copies (after the failure text).
+- Stored series short of `ExpectedSeriesCount` now count as unlisted ("unknown modality") instead of finishing cleanly.
+- A copy whose history lists none of the requested series now audits `TRANSFER_FAILED`.
+- One query for a copy's stored series (reconciliation and polling share it); tests use UIDs under `1.2.3.4.5.` and a
+  `SYNTH` MRN; the operator guide keeps a row for the count-only fallback message.
+
+Each new test was run red against the previous commit's source before the fix.
+
+Deferred (filed as issues): the job still ends `COMPLETED` when copies carry unlisted-series warnings, and many
+warnings on one request are cut at the 1000-character message limit.

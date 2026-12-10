@@ -42,4 +42,4 @@ Later triage, one note per GitHub issue:
 
 | Issue | File | Result |
 |---|---|---|
-| #1 | [copy-count-false-failure.md](copy-count-false-failure.md) | fixed on `fix/copy-count-false-failure` |
+| #1 | [copy-count-false-failure.md](copy-count-false-failure.md) | fixed |

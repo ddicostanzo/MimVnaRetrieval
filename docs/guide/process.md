@@ -228,8 +228,9 @@ one transfer:
 | A job ID MIM no longer has (HTTP 404) | Wait. Once older than the stall limit: `FAILED`, "MIM job history not found." |
 | Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
 | Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
-| Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MR)", audit `COPY_SERIES_UNLISTED`. The request ends `COMPLETED` with the warning in its message. MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
-| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested." |
+| Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
+| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. |
+| Every job is `FINISHED`, copy with no stored series (`mvr.RequestSeries`) | Compared by count with `ExpectedSeriesCount`: `FAILED` with "MIM finished but matched only n of m series in the staging list." when fewer are listed, otherwise `FINISHED`. |
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
 | Still active and older than the stall limit | `FAILED` with the reason `Still <status> after n min. The MIM job may still be running; verify in MIM before resubmitting.` The audit event is `TRANSFER_STALLED`. The MIM job is not cancelled. |
 | Otherwise | Only the checked time and MIM status are updated. |
@@ -296,7 +297,8 @@ For `COPYING`, the selected series are copied from the staging list to the desti
 ## Close-out
 
 **Requests (pass 7).** A `COPYING` request whose copy transfers are all terminal becomes `COMPLETED` if every one is
-`FINISHED`, otherwise `FAILED` with "n of m copy transfers failed:" and the reasons.
+`FINISHED`, otherwise `FAILED` with "n of m copy transfers failed:" and the reasons. Either way the existing message,
+including any unlisted-series warnings, is kept (after the failure text).
 
 **Jobs (pass 8).** A `VALIDATED` or `RUNNING` job closes when it has no open request and no `UNKNOWN` or `SUBMITTED`
 transfer. It becomes `COMPLETED_WITH_ISSUES` if any request is `FAILED` or `REVIEW_REQUIRED`, else `COMPLETED`; the

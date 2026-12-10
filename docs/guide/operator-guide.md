@@ -399,6 +399,7 @@ operator-side symptoms.
 | Retrieval `NO_SERIES` but images exist | MRN format in the VNA (leading zeros or issuer), modality code, or dates outside the window. |
 | Request message or copy warning `MIM job history lists n of m series; verify the unlisted series at the destination` | MIM finished the copy but did not list every series. Search the destination in the MIM client for the request's series, and resubmit by hand only the ones that are missing (see [several series in one copy request](known-limitations.md#verify-or-group)). |
 | Copy `FAILED: ... lists none of the m series requested` | The series are not yet in the staging list, or MIM matched nothing. Check the staging list in the MIM client. |
+| Copy `FAILED: matched only n of m series` | Only for a copy with no stored series (`mvr.RequestSeries`), which is compared by count. Check the destination in the MIM client before resubmitting. |
 | Transfer `FAILED: Submission outcome unknown after n attempts` | Look in the MIM Assistant service log around `SubmittedAt` (table `mvr.Transfer`). |
 | Transfer `FAILED: ... unattributed MIM job(s) could belong to this transfer` | The service found MIM job(s) it could not safely match (see [reconciliation](known-limitations.md#verify-reconciliation)). Check MIM job history for that patient and time. Resubmit by hand only if nothing arrived. |
 | Transfer `FAILED` with a MIM job ID conflict | MIM returned a job ID already attached to another transfer (audit event `MIM_JOB_ID_CONFLICT`). Check both transfers in MIM. |
