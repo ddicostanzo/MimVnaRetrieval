@@ -31,6 +31,62 @@ public sealed class MimClientTests : IDisposable
         Assert.Equal("BAD_JSON", ex.Code);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "[{\"patientId\":\"SYNTH_PID\",\"patientName\":\"SYNTH^NAME\"")]
+    [InlineData(HttpStatusCode.InternalServerError, "[{\"patientId\":\"SYNTH_PID\",\"patientName\":\"SYNTH^NAME\"}]")]
+    public async Task A_failed_response_body_never_reaches_the_exception_message(HttpStatusCode status, string body)
+    {
+        var mim = Client(_ => Respond(status, body));
+
+        var ex = await Assert.ThrowsAsync<MimApiException>(() => mim.GetJobHistoryAsync("job-1", CancellationToken.None));
+        Assert.DoesNotContain("SYNTH_PID", ex.Message);
+        Assert.DoesNotContain("SYNTH^NAME", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "{\"patientId\":\"SYNTH_PID\",\"startTime\":")]
+    [InlineData(HttpStatusCode.BadRequest, "{\"machineParsableError\":\"BAD_FILTER\",\"userFriendlyMessage\":\"No match for SYNTH_PID\"}")]
+    public async Task A_failed_get_never_puts_body_text_in_the_exception_message(HttpStatusCode status, string body)
+    {
+        var mim = Client(_ => Respond(status, body));
+
+        var ex = await Assert.ThrowsAsync<MimApiException>(() => mim.GetJobHistoryAsync("job-1", CancellationToken.None));
+        Assert.DoesNotContain("SYNTH_PID", ex.Message);
+    }
+
+    [Fact]
+    public async Task A_failed_get_without_a_mim_error_reports_the_body_length()
+    {
+        var mim = Client(_ => Respond(HttpStatusCode.BadGateway, "<html>Bad gateway</html>"));
+
+        var ex = await Assert.ThrowsAsync<MimApiException>(() => mim.GetJobHistoryAsync("job-1", CancellationToken.None));
+        Assert.Contains("24 chars", ex.Message);
+    }
+
+    [Fact]
+    public async Task An_empty_success_body_is_classified_as_empty()
+    {
+        var mim = Client(_ => Respond(HttpStatusCode.OK, ""));
+
+        var ex = await Assert.ThrowsAsync<MimApiException>(() => mim.GetJobHistoryAsync("job-1", CancellationToken.None));
+        Assert.Equal("EMPTY", ex.Code);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"SYNTH_PID,1\"]}", "UNEXPECTED_JOB_ID")]
+    [InlineData(HttpStatusCode.OK, "<html>SYNTH_PID</html>", "UNEXPECTED_RESPONSE")]
+    [InlineData(HttpStatusCode.BadRequest, "<html>SYNTH_PID</html>", "HTTP_400")]
+    [InlineData(HttpStatusCode.BadRequest, "{\"machineParsableError\":\"BAD_FILTER\",\"userFriendlyMessage\":\"No match for SYNTH_PID\"}", "BAD_FILTER")]
+    public async Task A_transfer_result_message_never_carries_body_text(HttpStatusCode status, string body, string code)
+    {
+        var mim = Client(_ => Respond(status, body));
+
+        var result = await mim.TransferAsync("{}", CancellationToken.None);
+        Assert.Equal(code, result.ErrorCode);
+        Assert.DoesNotContain("SYNTH_PID", result.Message);
+        Assert.Contains($"{body.Length} chars", result.Message);
+    }
+
     [Fact]
     public async Task A_missing_token_while_polling_is_a_classified_api_error()
     {

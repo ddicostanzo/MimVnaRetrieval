@@ -360,8 +360,10 @@ modality and study date.
 | Any other reply with a status of 500 or more | `Uncertain` | |
 | Anything else (other 4xx, other MIM error codes) | `Rejected` | Permanent. |
 
-Other calls (`GET`) throw a `MimApiException` on a non-success status (carrying the MIM error code and up to 500
-characters of the body), or with code `BAD_JSON` or `EMPTY` for an unreadable or empty body. The engine treats
+Other calls (`GET`) throw a `MimApiException` on a non-success status (carrying the MIM error code and the body
+length), or with code `BAD_JSON` or `EMPTY` for an unreadable or empty body. No message, from `POST /transfer` or a
+`GET`, carries body text, including MIM's `userFriendlyMessage`: MIM could echo values from the filter, and these
+messages are logged and stored. The engine treats
 network errors and `MimApiException` as transient while polling and reconciling.
 
 ## Options validation
