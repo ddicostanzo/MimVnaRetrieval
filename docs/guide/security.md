@@ -156,6 +156,7 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `RESUBMIT` | `Orchestrator`, when no MIM job was found and the transfer goes back in the queue | The attempt number and the grace period. |
 | `TRANSFER_FAILED` | `Orchestrator`, in three cases: a MIM job failed; an uncertain transfer had only unattributed candidate jobs past the stall limit; an uncertain transfer used all its attempts | MIM's failure reasons, or the explanation. |
 | `TRANSFER_STALLED` | `Orchestrator`, when a submitted transfer is still unfinished after the stall limit | The MIM status and the minutes elapsed. |
+| `COPY_SERIES_UNLISTED` | `Orchestrator`, when a copy finishes in MIM but its job history leaves out some requested series | How many series were listed and requested, and the unlisted ones by count and modality (no UIDs). The transfer is `FINISHED`. |
 | `MIM_JOB_ID_CONFLICT` | `Orchestrator`, when MIM returns a job ID another transfer already tracks | The job ID and a note that the transfer was not resubmitted. |
 
 How these events are found: the literals passed to `AuditAsync`, the event type inside the SQL statement of

@@ -227,8 +227,9 @@ one transfer:
 | A network or MIM error while polling | Left for the next tick (a warning is logged). |
 | A job ID MIM no longer has (HTTP 404) | Wait. Once older than the stall limit: `FAILED`, "MIM job history not found." |
 | Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
-| Every job is `FINISHED`, copy, at least as many series listed as requested | `FINISHED`. |
-| Every job is `FINISHED`, copy, fewer series listed than requested | `FAILED`: "MIM finished but matched only n of m series in the staging list." |
+| Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
+| Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MR)", audit `COPY_SERIES_UNLISTED`. The request ends `COMPLETED` with the warning in its message. MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
+| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested." |
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
 | Still active and older than the stall limit | `FAILED` with the reason `Still <status> after n min. The MIM job may still be running; verify in MIM before resubmitting.` The audit event is `TRANSFER_STALLED`. The MIM job is not cancelled. |
 | Otherwise | Only the checked time and MIM status are updated. |
@@ -373,7 +374,8 @@ There is no exponential back-off anywhere: every wait is a fixed setting.
 | MIM rejected the request (other errors) | `FAILED`, audited as `TRANSFER_REJECTED`. | Never retried. |
 | Transient error while polling or reconciling | Left for the next tick. | No limit. |
 | MIM job not finished | Polled every `Service:EnginePollSeconds`. | `Service:RetrievalStallMinutes` or `Service:CopyStallMinutes`, then `FAILED` ("verify in MIM"). |
-| Copy finished with fewer series than requested | `FAILED` ("matched only n of m series"). | No retry. |
+| Copy finished with some requested series not listed by MIM | `FINISHED` with a warning (`COPY_SERIES_UNLISTED`). | No retry. Verify the unlisted series at the destination. |
+| Copy finished with none of the requested series listed by MIM | `FAILED`. | No retry. |
 | Intake problem that may pass (SQL, disk, MIM unreachable) | The file stays in Processing and is retried every `Service:FilePollSeconds`. | No limit. |
 | Result writing failed | Retried every tick. | No limit. |
 

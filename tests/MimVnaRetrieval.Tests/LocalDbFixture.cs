@@ -94,6 +94,20 @@ VALUES (@jobId, @kind, @status, '{}');", new { jobId, kind, status });
         await cn.ExecuteAsync(sql, param);
     }
 
+    /// <summary>Runs a query against the test database and returns its first column of the first row.</summary>
+    public async Task<T> ScalarAsync<T>(string sql, object? param = null)
+    {
+        await using var cn = new SqlConnection(ConnectionString);
+        return await cn.ExecuteScalarAsync<T>(sql, param) ?? throw new InvalidOperationException("No row: " + sql);
+    }
+
+    /// <summary>Runs a query against the test database and maps its single row (e.g. to a tuple).</summary>
+    public async Task<T> ScalarRowAsync<T>(string sql, object? param = null)
+    {
+        await using var cn = new SqlConnection(ConnectionString);
+        return await cn.QuerySingleAsync<T>(sql, param);
+    }
+
     public async Task<TransferRecord> GetTransferRecordAsync(long transferId)
     {
         await using var cn = new SqlConnection(ConnectionString);

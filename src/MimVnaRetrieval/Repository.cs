@@ -801,6 +801,18 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
             new { copyTransferId }, ct))).ToList();
     }
 
+    /// <summary>Reads the series a COPY transfer is meant to move (mvr.RequestSeries.CopyTransferId), with their modality.</summary>
+    /// <param name="copyTransferId">The COPY transfer.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>One row per distinct SeriesInstanceUID; Modality may be null.</returns>
+    public async Task<List<(string SeriesInstanceUid, string? Modality)>> GetExpectedCopySeriesAsync(long copyTransferId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<(string, string?)>(Cmd(
+            "SELECT SeriesInstanceUid, MAX(Modality) FROM mvr.RequestSeries WHERE CopyTransferId = @copyTransferId GROUP BY SeriesInstanceUid",
+            new { copyTransferId }, ct))).ToList();
+    }
+
     // ---- Requests / selection ----------------------------------------------------------------
 
     /// <summary>

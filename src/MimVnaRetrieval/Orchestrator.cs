@@ -153,7 +153,8 @@ public sealed class Orchestrator : BackgroundService
     // 2 ----------------------------------------------------------------------------------------
     /// <summary>
     /// Pass 2: reads the MIM job history of every SUBMITTED transfer (all its job IDs). All FINISHED: a retrieval stores its
-    /// series and finishes; a copy that matched fewer series than expected FAILS. Some failed in MIM (FAILED, CANT_RETRY,
+    /// series and finishes; a copy finishes when MIM lists every requested series, finishes with a warning when it lists
+    /// only some, and FAILS when it lists none (see FinishCopyAsync). Some failed in MIM (FAILED, CANT_RETRY,
     /// REJECTED, CANCELLED) and the rest FINISHED: FAILED. Still unfinished after RetrievalStallMinutes or CopyStallMinutes:
     /// FAILED, with a note to verify in MIM. A job history MIM no longer has also FAILS, but only once past the stall limit.
     /// Otherwise only the checked time is updated.
@@ -210,12 +211,7 @@ public sealed class Orchestrator : BackgroundService
             }
             else
             {
-                var expected = t.ExpectedSeriesCount ?? 0;
-                if (series.Count < expected)
-                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", series.Count,
-                        $"MIM finished but matched only {series.Count} of {expected} series in the staging list.", ct);
-                else
-                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+                await FinishCopyAsync(t, series, ct);
             }
             return;
         }
@@ -240,6 +236,56 @@ public sealed class Orchestrator : BackgroundService
         else
         {
             await _repo.MarkCheckedAsync(t.TransferId, string.Join(",", statuses.Distinct()), ct);
+        }
+    }
+
+    /// <summary>
+    /// Settles a COPY whose MIM jobs all FINISHED by comparing the distinct series UIDs the job histories list with the
+    /// series the transfer was meant to move. MIM lists only the series that "triggered the job", so a short list does not
+    /// prove a series is missing, and the destination cannot be queried through the API. Every requested series listed:
+    /// FINISHED. Some listed: FINISHED with a warning (counts and modalities only) and a COPY_SERIES_UNLISTED audit event.
+    /// None listed: FAILED. A transfer without stored series falls back to comparing the count with ExpectedSeriesCount.
+    /// </summary>
+    private async Task FinishCopyAsync(TransferRecord t, List<Dictionary<string, JsonElement>> series, CancellationToken ct)
+    {
+        var expected = await _repo.GetExpectedCopySeriesAsync(t.TransferId, ct);
+        if (expected.Count == 0)
+        {
+            var want = t.ExpectedSeriesCount ?? 0;
+            if (series.Count < want)
+                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", series.Count,
+                    $"MIM finished but matched only {series.Count} of {want} series in the staging list.", ct);
+            else
+                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+            return;
+        }
+
+        var listed = series.Select(s => SeriesFields.Get(s, "SeriesInstanceUID"))
+            .Where(u => !string.IsNullOrEmpty(u)).ToHashSet(StringComparer.Ordinal);
+        var unlisted = expected.Where(e => !listed.Contains(e.SeriesInstanceUid)).ToList();
+        var found = expected.Count - unlisted.Count;
+
+        if (unlisted.Count == 0)
+        {
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, null, ct);
+        }
+        else if (found == 0)
+        {
+            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", 0,
+                $"MIM finished but its job history lists none of the {expected.Count} series requested.", ct);
+        }
+        else
+        {
+            var byModality = string.Join(", ", unlisted
+                .GroupBy(e => string.IsNullOrWhiteSpace(e.Modality) ? "unknown modality" : e.Modality.Trim(), StringComparer.OrdinalIgnoreCase)
+                .OrderBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => $"{g.Count()} {g.Key}"));
+            var warning = $"MIM job history lists {found} of {expected.Count} series; verify the unlisted series at the destination (unlisted: {byModality}).";
+            if (await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, warning, ct))
+            {
+                await _repo.AuditAsync(t.JobId, t.TransferId, "COPY_SERIES_UNLISTED", warning, ct);
+                _log.LogWarning("Job {JobId}: copy transfer {TransferId} finished; {Warning}", t.JobId, t.TransferId, warning);
+            }
         }
     }
 
@@ -587,7 +633,12 @@ public sealed class Orchestrator : BackgroundService
     }
 
     // 7 ----------------------------------------------------------------------------------------
-    private async Task CloseRequestsAsync(CancellationToken ct)
+    /// <summary>
+    /// Pass 7: closes every COPYING request whose copy transfers are all terminal. All FINISHED: COMPLETED, with any copy
+    /// warnings (for example unlisted series) appended to the request message. Otherwise FAILED with the copies' reasons.
+    /// </summary>
+    /// <param name="ct">Cancels the database calls.</param>
+    internal async Task CloseRequestsAsync(CancellationToken ct)
     {
         foreach (var req in await _repo.GetRequestsByStatusAsync(RequestStatus.Copying, ct))
             await IsolateAsync($"Closing request {req.RequestPk}", () => CloseRequestAsync(req, ct), ct);
@@ -600,7 +651,12 @@ public sealed class Orchestrator : BackgroundService
 
         var bad = copies.Where(c => c.Status != TransferStatus.Finished).ToList();
         if (bad.Count == 0)
-            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Completed, req.Message, ct);
+        {
+            // A copy can finish with a warning (FinishCopyAsync); keep it visible on the request.
+            var warnings = copies.Select(c => c.FailureReason).Where(w => !string.IsNullOrWhiteSpace(w)).Distinct().ToList();
+            var message = string.Join(" ", new[] { req.Message }.Concat(warnings).Where(m => !string.IsNullOrWhiteSpace(m)));
+            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Completed, message.Length == 0 ? req.Message : message, ct);
+        }
         else
             await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
                 $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ", bad.Select(b => b.FailureReason).Distinct()), ct);

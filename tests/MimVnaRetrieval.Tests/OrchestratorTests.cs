@@ -63,6 +63,29 @@ public sealed class OrchestratorTests : IAsyncLifetime
         return id;
     }
 
+    /// <summary>Seeds a COPYING request and a SUBMITTED COPY transfer that is meant to move the given series (all MR).</summary>
+    private async Task<(long Request, long Transfer)> SubmittedCopyAsync(long jobId, string mimJobId, params string[] uids)
+    {
+        var t = await SubmittedTransferAsync(jobId, mimJobId);
+        await _db.ExecAsync("UPDATE mvr.Transfer SET Kind = 'COPY', ExpectedSeriesCount = @n WHERE TransferId = @t", new { n = uids.Length, t });
+        var request = await _db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, @rid, 2, 'TEST0001', '2016-02-01', '2016-01-01', '2016-03-01', 'COPYING')",
+            new { jobId, rid = "R-" + mimJobId });
+        foreach (var uid in uids)
+            await _db.ExecAsync(@"INSERT INTO mvr.RequestSeries (RequestPk, SeriesInstanceUid, Modality, Selected, Reason, CopyTransferId)
+                VALUES (@request, @uid, 'MR', 1, 'SELECTED', @t)", new { request, uid, t });
+        return (request, t);
+    }
+
+    /// <summary>A FINISHED copy job history listing the given series UIDs.</summary>
+    private static string CopyHistory(string jobId, params string[] uids) => JsonSerializer.Serialize(new
+    {
+        jobId,
+        ruleName = Rule,
+        status = "FINISHED",
+        series = uids.Select(u => new Dictionary<string, string> { ["SeriesInstanceUID"] = u, ["Modality"] = "MR" }).ToArray()
+    });
+
     private async Task<long> UnknownRetrievalAsync(long jobId, int minutesAgo, int attempts = 1)
     {
         var id = await _db.SeedTransferAsync(jobId, TransferStatus.Unknown);
@@ -112,6 +135,100 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await Engine().PollSubmittedAsync(CancellationToken.None); // must not throw
 
         Assert.Equal(TransferStatus.Submitted, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    // Issue #1: COPY job history listing fewer series than were sent ---------------------------
+
+    [Fact]
+    public async Task A_copy_whose_history_lists_fewer_series_finishes_with_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2", "9.3", "9.4", "9.5");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1", "9.2", "9.3", "9.4"));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Finished, rec.Status);
+        Assert.Contains("lists 4 of 5 series", rec.FailureReason);
+        Assert.Contains("1 MR", rec.FailureReason);
+        Assert.DoesNotContain("9.5", rec.FailureReason);
+        Assert.Equal(1, await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @t AND EventType = 'COPY_SERIES_UNLISTED'", new { t }));
+    }
+
+    [Theory]
+    [InlineData("9.1", "9.1")]        // a requested series listed twice
+    [InlineData("9.1", "8.8")]        // a series that was not requested
+    public async Task Only_distinct_requested_series_count_toward_a_copy(string listedA, string listedB)
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", listedA, listedB));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Finished, rec.Status);
+        Assert.Contains("lists 1 of 2 series", rec.FailureReason);
+    }
+
+    [Fact]
+    public async Task A_copy_whose_history_lists_every_requested_series_finishes_cleanly()
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.2", "9.1"));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Finished, rec.Status);
+        Assert.True(string.IsNullOrEmpty(rec.FailureReason), rec.FailureReason);
+    }
+
+    [Fact]
+    public async Task A_copy_whose_history_lists_none_of_the_requested_series_fails()
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "8.8"));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferRecordAsync(t)).Status);
+    }
+
+    [Fact]
+    public async Task A_request_whose_copy_finished_with_a_warning_completes_and_carries_it()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = N'Selected 1 study.' WHERE RequestPk = @request", new { request });
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        await engine.CloseRequestsAsync(CancellationToken.None);
+
+        var (status, message) = await _db.ScalarRowAsync<(string, string)>(
+            "SELECT Status, Message FROM mvr.Request WHERE RequestPk = @request", new { request });
+        Assert.Equal(RequestStatus.Completed, status);
+        Assert.StartsWith("Selected 1 study.", message);
+        Assert.Contains("lists 1 of 2 series", message);
+    }
+
+    [Fact]
+    public async Task A_copy_without_stored_series_falls_back_to_the_expected_count()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-C");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET Kind = 'COPY', ExpectedSeriesCount = 2 WHERE TransferId = @t", new { t });
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferRecordAsync(t)).Status);
     }
 
     // M-c / L-c ------------------------------------------------------------------------------

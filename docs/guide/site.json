@@ -217,6 +217,16 @@
       ]
     },
     {
+      "source": "docs/triage/copy-count-false-failure.md",
+      "output": "records/triage/copy-count-false-failure.html",
+      "title": "Issue #1: COPY failed on a short series list",
+      "section": "Records",
+      "order": 236,
+      "sites": [
+        "staff"
+      ]
+    },
+    {
       "source": "docs/pilot/2026-12-04-pilot-run-sheet.md",
       "output": "records/pilot/2026-12-04-pilot-run-sheet.html",
       "title": "Pilot run sheet, 2026-12-04",
