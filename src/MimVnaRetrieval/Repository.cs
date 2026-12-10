@@ -195,6 +195,17 @@ public sealed class SeriesRecord
     public string? PatientId { get; set; }
 }
 
+/// <summary>A mvr.RequestSeries row reduced to what a COPY transfer's completion check needs.</summary>
+public sealed class CopySeriesRow
+{
+    /// <summary>mvr.RequestSeries.RequestPk: the request that selected the series.</summary>
+    public long RequestPk { get; set; }
+    /// <summary>mvr.RequestSeries.SeriesInstanceUid.</summary>
+    public string SeriesInstanceUid { get; set; } = "";
+    /// <summary>mvr.RequestSeries.Modality; null when unknown.</summary>
+    public string? Modality { get; set; }
+}
+
 /// <summary>A transfer's Status and FailureReason columns, for queries that only need the state of related transfers.</summary>
 public sealed class StatusReason
 {
@@ -789,16 +800,32 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
         await tx.CommitAsync(ct);
     }
 
-    /// <summary>Reads the distinct series UIDs that a COPY transfer is meant to move (mvr.RequestSeries.CopyTransferId).</summary>
+    /// <summary>
+    /// Reads the series a COPY transfer is meant to move (mvr.RequestSeries.CopyTransferId): one row per request and series,
+    /// because requests of a job that select the same series share one transfer.
+    /// </summary>
     /// <param name="copyTransferId">The COPY transfer.</param>
     /// <param name="ct">Cancels the database call.</param>
-    /// <returns>The expected SeriesInstanceUIDs.</returns>
-    public async Task<List<string>> GetExpectedCopyUidsAsync(long copyTransferId, CancellationToken ct)
+    /// <returns>The rows; Modality may be null. Distinct SeriesInstanceUIDs give the series the transfer moves.</returns>
+    public async Task<List<CopySeriesRow>> GetCopySeriesAsync(long copyTransferId, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
-        return (await cn.QueryAsync<string>(Cmd(
-            "SELECT DISTINCT SeriesInstanceUid FROM mvr.RequestSeries WHERE CopyTransferId = @copyTransferId",
+        return (await cn.QueryAsync<CopySeriesRow>(Cmd(
+            "SELECT RequestPk, SeriesInstanceUid, Modality FROM mvr.RequestSeries WHERE CopyTransferId = @copyTransferId",
             new { copyTransferId }, ct))).ToList();
+    }
+
+    /// <summary>Appends a sentence to a request's message (space-separated), leaving its status unchanged.</summary>
+    /// <param name="requestPk">The request.</param>
+    /// <param name="text">The text to append.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    public async Task AppendRequestMessageAsync(long requestPk, string text, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Message = LEFT(CASE WHEN Message IS NULL OR Message = N'' THEN @text ELSE Message + N' ' + @text END, 1000),
+    UpdatedAt = SYSDATETIMEOFFSET()
+WHERE RequestPk = @requestPk", new { requestPk, text }, ct));
     }
 
     // ---- Requests / selection ----------------------------------------------------------------

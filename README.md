@@ -67,7 +67,8 @@ These documents are rendered into the staff site as a record of how the service 
   [R2](docs/triage/r2-guard-connection-leak.md),
   [R3](docs/triage/r3-original-jobfile-exposure.md),
   [R4](docs/triage/r4-deploy-script.md) and
-  [R5](docs/triage/r5-intake-date-crash.md).
+  [R5](docs/triage/r5-intake-date-crash.md), and [issue #1](docs/triage/copy-count-false-failure.md) (a copy marked
+  failed when MIM listed fewer series).
 - [Pilot run sheet, 2026-12-04](docs/pilot/2026-12-04-pilot-run-sheet.md): the checks still open before production use.
 
 ## About this file

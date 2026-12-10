@@ -40,8 +40,13 @@ Test A ran a one-row job at 5 into a non-production patient list: 15 selected se
 each `FINISHED` with 5 of 5 series matched, and the MIM client showed all 15 series once each, none missing and none
 duplicated. The default was raised from 1 to 5 on that result.
 
-Values above 5 are not verified. A copy where MIM reports fewer series than requested is still marked `FAILED`
-("matched only n of m series"), which is the symptom to watch for. If it appears, set the value back to 1.
+Values above 5 are not verified. In later runs at 5, a small share of copies finished in MIM with one requested series
+missing from the job history, although every series had reached the destination. MIM's job history lists only the
+series that triggered the job, and the API cannot query the destination, so the service cannot tell a series MIM left
+off the list from one that was not copied. Such a copy now ends `FINISHED` with the warning "MIM job history lists n of
+m series; verify the unlisted series at the destination" and an audit event `COPY_SERIES_UNLISTED`. Check those series
+in the MIM client. Setting the value back to 1 is not needed for this warning alone. A copy whose history lists none of
+the requested series still ends `FAILED`.
 
 ### Event rules on the receiver AE {#verify-event-rules}
 

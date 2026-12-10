@@ -1,0 +1,107 @@
+{
+  "metadata": {
+    "title": "COPY with a short MIM job-history series list finishes with a warning (issue #1)",
+    "spec": "https://github.com/ddicostanzo/MimVnaRetrieval/issues/1#issuecomment-7597542445",
+    "triage": "docs/triage/copy-count-false-failure.md",
+    "branch": "fix/copy-count-false-failure",
+    "target": "main",
+    "merge": "hold for owner review (matching code); no auto-merge",
+    "verify": [
+      "dotnet test MimVnaRetrieval.sln",
+      "powershell.exe -NoProfile -Command \"Invoke-Pester -Path tests/deploy\""
+    ]
+  },
+  "tasks": [
+    {
+      "id": "task-01",
+      "title": "Judge a finished COPY by the requested series UIDs MIM lists",
+      "depends_on": [],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "src/MimVnaRetrieval/Repository.cs",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs",
+        "tests/MimVnaRetrieval.Tests/LocalDbFixture.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "src/MimVnaRetrieval/Repository.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/LocalDbFixture.cs": "modify"
+      },
+      "test_approach": "OrchestratorTests against LocalDB with FakeMim: cycle 1 (4 of 5 listed) is already red; cycle 2 (one UID listed twice of 2 requested) red on behaviour; cycle 3 (none listed -> FAILED) is coverage-only, shown red by a temporary mutation; also an unrequested UID in the history does not count.",
+      "criteria": [
+        "All FINISHED and every requested UID listed: transfer FINISHED, SeriesCount = number of requested UIDs listed, no FailureReason",
+        "All FINISHED, some but not all requested UIDs listed: transfer FINISHED, FailureReason 'MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MOD[, ...])', one COPY_SERIES_UNLISTED audit event with the same text",
+        "All FINISHED, none of the requested UIDs listed: transfer FAILED",
+        "Listed UIDs are de-duplicated and only requested UIDs count; text never contains a UID, only counts and modalities",
+        "Transfers with no RequestSeries rows fall back to ExpectedSeriesCount"
+      ]
+    },
+    {
+      "id": "task-02",
+      "title": "Carry copy warnings into the completed request's message",
+      "depends_on": [
+        "task-01"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify"
+      },
+      "test_approach": "OrchestratorTests: a COPYING request whose copies are all FINISHED, one with the warning, closes COMPLETED with the warning in Message (red today: message not carried).",
+      "criteria": [
+        "Request COMPLETED when every copy is FINISHED, including copies with a warning",
+        "Distinct warnings from finished copies are appended to the request Message (existing message kept); the stored text fits the column"
+      ]
+    },
+    {
+      "id": "task-03",
+      "title": "Document the new outcome",
+      "depends_on": [
+        "task-01",
+        "task-02"
+      ],
+      "files": [
+        "docs/guide/process.md",
+        "docs/guide/known-limitations.md",
+        "docs/guide/operator-guide.md",
+        "docs/guide/security.md",
+        "docs/guide/site.json",
+        "docs/triage/README.md",
+        "README.md",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs"
+      ],
+      "file_ops": {
+        "docs/guide/process.md": "modify",
+        "docs/guide/known-limitations.md": "modify",
+        "docs/guide/operator-guide.md": "modify",
+        "docs/guide/security.md": "modify",
+        "docs/guide/site.json": "modify",
+        "docs/triage/README.md": "modify",
+        "README.md": "modify",
+        "tests/MimVnaRetrieval.Tests/DocsCoverageTests.cs": "modify"
+      },
+      "test_approach": "DocsBuilder.Tests (doc build and coverage) pass.",
+      "criteria": [
+        "process.md poll outcomes describe the UID comparison, the warning and the none-listed failure",
+        "known-limitations.md verify-or-group no longer tells operators to set MaxSeriesPerCopyRequest back to 1 for this symptom; explains the warning and to verify at the destination",
+        "operator-guide troubleshooting row covers the new warning text",
+        "security.md audit table lists COPY_SERIES_UNLISTED and the new TRANSFER_FAILED case; the triage note is in the records site (site.json, triage index, README hub)"
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "task-01"
+    ],
+    [
+      "task-02"
+    ],
+    [
+      "task-03"
+    ]
+  ]
+}

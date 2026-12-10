@@ -37,3 +37,9 @@ powershell.exe -NoProfile -Command "Invoke-Pester -Path tests/deploy"   # Pester
 | R3 | [r3-original-jobfile-exposure.md](r3-original-jobfile-exposure.md) | fixed |
 | R4 | [r4-deploy-script.md](r4-deploy-script.md) | fixed |
 | R5 | [r5-intake-date-crash.md](r5-intake-date-crash.md) | fixed |
+
+Later triage, one note per GitHub issue:
+
+| Issue | File | Result |
+|---|---|---|
+| #1 | [copy-count-false-failure.md](copy-count-false-failure.md) | fixed |
