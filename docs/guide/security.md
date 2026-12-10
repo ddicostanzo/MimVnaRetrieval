@@ -129,8 +129,8 @@ Source `MimVnaRetrieval` in the Windows Application log. Messages use job IDs, r
 IDs, not MRNs. They also contain:
 
 - job names and file names as the submitters wrote them (a submitter could put an identifier in a file name);
-- for MIM API errors while polling or reconciling, up to 500 characters of MIM's reply body, which MIM could echo from the
-  filter;
+- for MIM API errors, MIM's error code and the length of its reply. The reply text itself, including MIM's
+  `userFriendlyMessage`, is never logged or stored, because MIM could echo values from the filter;
 - the paths of the data folders.
 
 A rejected file leaves only a line such as `Rejected <file>; see <file>.errors.txt.` in the log: the reasons are in the

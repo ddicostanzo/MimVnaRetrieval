@@ -126,7 +126,7 @@ public sealed class MessageFeedback
 /// <summary>Error body returned by MIM on HTTP failures (WebApiErrorMessage in assistant.yaml).</summary>
 public sealed class WebApiError
 {
-    /// <summary>userFriendlyMessage: text meant for people; shown in failure reasons.</summary>
+    /// <summary>userFriendlyMessage: text meant for people. Not logged or stored, because MIM may echo filter values in it.</summary>
     public string? UserFriendlyMessage { get; set; }
     /// <summary>machineParsableError: stable error code, for example NO_SERIES or FORWARD_TIME_OUT. Drives error classification in <see cref="MimAssistantClient.TransferAsync"/>.</summary>
     public string? MachineParsableError { get; set; }
@@ -211,7 +211,7 @@ public sealed class MimApiException : Exception
     /// <summary>Creates the exception; the message is "MIM API returned {status} {code}: {message}".</summary>
     /// <param name="statusCode">HTTP status code, or 0 when no request was sent.</param>
     /// <param name="code">Machine-parsable error code; may be null.</param>
-    /// <param name="message">Detail text (already truncated by callers where it comes from a response body).</param>
+    /// <param name="message">Detail text. Never contains response body text, only its length.</param>
     public MimApiException(int statusCode, string? code, string message)
         : base($"MIM API returned {statusCode} {code}: {message}")
     {
@@ -386,17 +386,16 @@ public sealed class MimAssistantClient
         using var resp = await _factory.CreateClient(HttpClientName).SendAsync(req, ct);
         var body = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-        {
-            // Never the raw body: job-history and activity responses carry patient fields, and this message is logged.
-            var err = TryError(body);
-            throw new MimApiException((int)resp.StatusCode, err?.MachineParsableError, Truncate(err?.UserFriendlyMessage, 500));
-        }
+            // No body text, not even userFriendlyMessage: MIM may echo filter values, and this message is logged.
+            throw new MimApiException((int)resp.StatusCode, TryError(body)?.MachineParsableError, BodySummary(body));
+        if (string.IsNullOrWhiteSpace(body))
+            throw new MimApiException((int)resp.StatusCode, "EMPTY", "Empty response body.");
         T? value;
         try { value = JsonSerializer.Deserialize<T>(body, MimJson.Options); }
         catch (JsonException ex)
         {
             // e.g. a proxy or login page returned with 200, or a schema change.
-            throw new MimApiException((int)resp.StatusCode, "BAD_JSON", $"{ex.Message} ({body.Length} chars)");
+            throw new MimApiException((int)resp.StatusCode, "BAD_JSON", $"{ex.Message} {BodySummary(body)}");
         }
         return value ?? throw new MimApiException((int)resp.StatusCode, "EMPTY", "Empty response body.");
     }
@@ -493,16 +492,15 @@ public sealed class MimAssistantClient
                 {
                     // Job IDs are stored in VARCHAR(64) and comma-joined; anything else cannot be tracked safely.
                     if (fb.JobIds!.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > MaxJobIdLength || id.Contains(',')))
-                        return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_JOB_ID", $"Response body: {text.Length} chars.");
+                        return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_JOB_ID", BodySummary(text));
                     return new(TransferOutcome.Accepted, fb.JobIds!, null, null);
                 }
-                return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_RESPONSE", $"Response body: {text.Length} chars.");
+                return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_RESPONSE", BodySummary(text));
             }
 
-            var err = TryError(text);
-            var code = err?.MachineParsableError;
-            // Never the raw body: Message is logged and stored, and MIM responses can carry patient fields.
-            var msg = err?.UserFriendlyMessage ?? $"Response body: {text.Length} chars.";
+            var code = TryError(text)?.MachineParsableError;
+            // No body text, not even userFriendlyMessage: Message is logged and stored, and MIM may echo filter values.
+            var msg = BodySummary(text);
             _log.LogInformation("POST /transfer returned {Status} {Code}", (int)resp.StatusCode, code);
 
             if (resp.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
@@ -535,7 +533,10 @@ public sealed class MimAssistantClient
         catch (JsonException) { return null; }
     }
 
-    /// <summary>Shortens text to a maximum length, used before storing or logging response bodies and messages.</summary>
+    /// <summary>Describes a MIM response body by its length only, so its content never reaches a log or a stored message.</summary>
+    private static string BodySummary(string body) => $"Response body: {body.Length} chars.";
+
+    /// <summary>Shortens text to a maximum length, used before storing values in length-limited columns.</summary>
     /// <param name="s">Text to shorten; null gives an empty string.</param>
     /// <param name="max">Maximum length in characters.</param>
     /// <returns>The text, cut to <paramref name="max"/> characters when longer; never null.</returns>
