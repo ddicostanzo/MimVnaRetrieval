@@ -245,8 +245,8 @@ public sealed class Orchestrator : BackgroundService
     /// prove a series is missing, and the destination cannot be queried through the API. Every requested series listed:
     /// FINISHED. Some listed: FINISHED with a warning (counts and modalities only, never UIDs), a COPY_SERIES_UNLISTED audit
     /// event, and a warning appended to the message of each request whose own series were unlisted, all in one transaction
-    /// (a failure part-way leaves the transfer SUBMITTED for the next poll). None listed: FAILED
-    /// (audit TRANSFER_FAILED). Stored series short of ExpectedSeriesCount count as unlisted with an unknown modality.
+    /// (a failure part-way leaves the transfer SUBMITTED for the next poll). None listed: FAILED with a TRANSFER_FAILED
+    /// audit event, also in one transaction. Stored series short of ExpectedSeriesCount count as unlisted with an unknown modality.
     /// A transfer without stored series falls back to comparing the count with ExpectedSeriesCount.
     /// </summary>
     private async Task FinishCopyAsync(TransferRecord t, List<Dictionary<string, JsonElement>> series, CancellationToken ct)
@@ -280,9 +280,9 @@ public sealed class Orchestrator : BackgroundService
         }
         else if (found == 0)
         {
+            // The FAILED mark and its TRANSFER_FAILED audit event are written in one transaction (issue #25).
             var reason = $"MIM finished but its job history lists none of the {total} series requested.";
-            if (await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", 0, reason, ct))
-                await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", reason, ct);
+            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, "FINISHED", 0, reason, ct);
         }
         else
         {

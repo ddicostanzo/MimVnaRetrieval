@@ -406,18 +406,20 @@ public sealed class Repository
 
     /// <summary>
     /// Creates a job in one transaction: the mvr.Job row (Status VALIDATED), an mvr.Request row per file row (status PENDING,
-    /// window = reference date +/- windowDays), an mvr.Transfer row per retrieval (RETRIEVE, PENDING) and the mvr.RequestRetrieval
-    /// links. All or nothing.
+    /// window = reference date +/- windowDays), an mvr.Transfer row per retrieval (RETRIEVE, PENDING), the mvr.RequestRetrieval
+    /// links, and the audit events: JOB_ACCEPTED (the number of requests and retrievals, the destination and the owner) and
+    /// one JOB_WARNING per warning. All or nothing: a failure rolls everything back, so no job exists without its audit events.
     /// </summary>
     /// <param name="job">Job column values.</param>
     /// <param name="rows">Parsed file rows, one request each.</param>
     /// <param name="windowDays">Days either side of each reference date; sets each request's WindowStart and WindowEnd.</param>
     /// <param name="retrievals">Retrieval transfers to create; each lists the request ids it serves, which must appear in <paramref name="rows"/>.</param>
+    /// <param name="warnings">Parse warnings of the accepted file (<see cref="JobParseResult.Warnings"/>), audited in the order given; each is truncated to 2000 characters. Empty for none.</param>
     /// <param name="ct">Cancels the database call.</param>
     /// <returns>The new JobId.</returns>
     /// <exception cref="System.Collections.Generic.KeyNotFoundException">A retrieval names a request id that is not in <paramref name="rows"/>; the transaction is rolled back.</exception>
     public async Task<long> CreateJobAsync(NewJob job, IReadOnlyList<JobRow> rows, int windowDays,
-                                           IReadOnlyList<NewRetrieval> retrievals, CancellationToken ct)
+                                           IReadOnlyList<NewRetrieval> retrievals, IReadOnlyList<string> warnings, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
@@ -464,6 +466,18 @@ VALUES (@JobId, 'RETRIEVE', @Mrn, @Modality, @WindowStart, @WindowEnd, 'PENDING'
                 await cn.ExecuteAsync(Cmd("INSERT INTO mvr.RequestRetrieval (RequestPk, TransferId) VALUES (@pk, @transferId);",
                     new { pk = pkByRequestId[rid], transferId }, ct, tx));
         }
+
+        // The audit events share the job's transaction: a job never exists without them (issue #8).
+        await cn.ExecuteAsync(Cmd("INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_ACCEPTED', @detail)",
+            new
+            {
+                jobId,
+                detail = MimAssistantClient.Truncate(
+                    $"{rows.Count} requests, {retrievals.Count} VNA retrievals, destination '{job.DestinationName}', owner '{job.Owner}'.", 2000)
+            }, ct, tx));
+        foreach (var w in warnings)
+            await cn.ExecuteAsync(Cmd("INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_WARNING', @detail)",
+                new { jobId, detail = MimAssistantClient.Truncate(w, 2000) }, ct, tx));
 
         await tx.CommitAsync(ct);
         return jobId;
@@ -889,6 +903,42 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
                 "UPDATE mvr.Request SET Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
                 new { requestPk, message = RequestMessage.Append(rows[0], text, RequestMessage.MaxLength) }, ct, tx));
         }
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Fails an in-flight transfer and writes its TRANSFER_FAILED audit event in one transaction: the guarded
+    /// in-flight -> FAILED mark (as <see cref="MarkTerminalAsync"/> does it) and the audit row. A stop or error part-way
+    /// writes neither, so the transfer stays in flight and the next poll settles it again.
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="mimStatus">MIM's status text; null keeps the stored value.</param>
+    /// <param name="seriesCount">Series count to store; null stores NULL.</param>
+    /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and both rows were written; false for a stale writer, with nothing written.</returns>
+    public async Task<bool> FailTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, int? seriesCount,
+        string reason, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var detail = MimAssistantClient.Truncate(reason, 2000);
+        var marked = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'FAILED', MimStatus = COALESCE(@mimStatus, MimStatus), SeriesCount = @seriesCount,
+    FailureReason = @detail, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, mimStatus, seriesCount, detail }, ct, tx));
+        if (marked != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_FAILED', @detail)",
+            new { jobId, transferId, detail }, ct, tx));
         await tx.CommitAsync(ct);
         return true;
     }

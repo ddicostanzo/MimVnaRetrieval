@@ -140,8 +140,9 @@ accepted stays in Processing until its results are written.
    next cycle.
 6. **Plan.** The retrievals are planned (next section) and a `POST /transfer` body is built for each.
 7. **Store.** In one SQL transaction: the job (`VALIDATED`), one request per row (`PENDING`, with its window), one
-   `RETRIEVE` transfer per planned retrieval (`PENDING`, with the exact body to send) and the links between them.
-   Then the audit events `JOB_ACCEPTED` and one `JOB_WARNING` per warning.
+   `RETRIEVE` transfer per planned retrieval (`PENDING`, with the exact body to send), the links between them, and
+   the audit events `JOB_ACCEPTED` and one `JOB_WARNING` per warning. A failure part-way stores nothing, so the file
+   stays in Processing and is retried at the next cycle.
 
 | Outcome | What happens |
 |---|---|
@@ -229,7 +230,7 @@ one transfer:
 | Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
 | Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
 | Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: j MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Once the next warning would push a request's message past 1000 characters, all its warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: j MR, ...); see COPY_SERIES_UNLISTED in the audit trail.", where k is the number of copies that warned about this request's own series ("1 copy lists ..." when k is 1) and each j is a count of unlisted series; later warnings update that sentence. The sentence goes after the request's other text; if both together would pass the limit, the other text is cut (ending in "…") and the sentence is kept whole. If the sentence alone would pass the limit, its least frequent modalities are merged into one "j other modalities" entry, which later merges add to; from then on the per-modality totals are approximate, while k and the sum of the counts stay exact. The transfer status, the audit event and the request warnings are written in one transaction, so a stop or error part-way writes none of them and the next poll settles the copy again. The job closes `COMPLETED_WITH_ISSUES` (see [Close-out](#close-out)). Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
-| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. |
+| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. The transfer status and the audit event are written in one transaction, so a stop or error part-way writes neither and the next poll settles the copy again. |
 | Every job is `FINISHED`, copy with no stored series (`mvr.RequestSeries`) | Compared by count with `ExpectedSeriesCount`: `FAILED` with "MIM finished but matched only n of m series in the staging list." when fewer are listed, otherwise `FINISHED`. |
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
 | Still active and older than the stall limit | `FAILED` with the reason `Still <status> after n min. The MIM job may still be running; verify in MIM before resubmitting.` The audit event is `TRANSFER_STALLED`. The MIM job is not cancelled. |
