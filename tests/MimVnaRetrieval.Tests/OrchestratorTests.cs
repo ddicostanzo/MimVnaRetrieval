@@ -307,6 +307,79 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(TransferStatus.Failed, (await _db.GetTransferRecordAsync(t)).Status);
     }
 
+    // Issue #11: many warned copies of one request fold into one summary -------------------------
+
+    /// <summary>
+    /// Attaches <paramref name="count"/> more SUBMITTED COPY transfers to an existing request. Each is meant to move two series
+    /// (all MR) and its fake job history lists only the first, so each finishes with one unlisted series and one warning.
+    /// </summary>
+    private async Task AttachUnlistedCopiesAsync(long jobId, long request, int count)
+    {
+        for (var n = 1; n <= count; n++)
+        {
+            var i = n; // the history lambda runs later, so it must not capture the loop variable
+            var mimJobId = "J-X" + i;
+            var t = await SubmittedTransferAsync(jobId, mimJobId);
+            await _db.ExecAsync("UPDATE mvr.Transfer SET Kind = 'COPY', RequestPk = @request, ExpectedSeriesCount = 2 WHERE TransferId = @t",
+                new { request, t });
+            await SeriesForCopyAsync(request, t, $"8.{i}.1", $"8.{i}.2");
+            _mim.Get["job-history/" + mimJobId] = () => (HttpStatusCode.OK, CopyHistory(mimJobId, $"8.{i}.1"));
+        }
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex SummaryK = new(@"(\d+) copies list fewer series than requested");
+
+    [Fact]
+    public async Task Warnings_past_1000_characters_fold_into_one_summary_of_the_warned_copies()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = N'Selected 1 study.' WHERE RequestPk = @request", new { request });
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        await AttachUnlistedCopiesAsync(job, request, 11); // 12 warned copies, about 100 characters of warning each
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        await engine.CloseRequestsAsync(CancellationToken.None);
+
+        var (status, message) = await RequestAsync(request);
+        Assert.Equal(RequestStatus.Completed, status);
+        Assert.True(message!.Length <= 1000, $"message is {message.Length} characters");
+        Assert.StartsWith("Selected 1 study.", message);
+        var warned = await _db.ScalarAsync<int>(@"SELECT COUNT(*) FROM mvr.Transfer WHERE Kind = 'COPY' AND Status = 'FINISHED'
+            AND FailureReason IS NOT NULL AND TransferId IN (SELECT CopyTransferId FROM mvr.RequestSeries WHERE RequestPk = @request)", new { request });
+        Assert.Equal(12, warned);
+        var summary = Assert.Single(SummaryK.Matches(message));
+        Assert.Equal(warned, int.Parse(summary.Groups[1].Value));
+        Assert.DoesNotContain("MIM job history lists", message);
+        Assert.EndsWith("see COPY_SERIES_UNLISTED in the audit trail.", message);
+    }
+
+    [Fact]
+    public async Task A_failed_request_with_many_warned_copies_leads_with_the_failure_and_ends_with_one_summary()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        var failed = await _db.SeedTransferAsync(job, TransferStatus.Failed, "COPY");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET FailureReason = N'HTTP_400' WHERE TransferId = @failed", new { failed });
+        await SeriesForCopyAsync(request, failed, "9.3");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        await AttachUnlistedCopiesAsync(job, request, 11); // 12 warned copies and 1 failed copy
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        await engine.CloseRequestsAsync(CancellationToken.None);
+
+        var (status, message) = await RequestAsync(request);
+        Assert.Equal(RequestStatus.Failed, status);
+        Assert.True(message!.Length <= 1000, $"message is {message.Length} characters");
+        Assert.StartsWith("1 of 13 copy transfers failed: HTTP_400", message);
+        Assert.EndsWith("see COPY_SERIES_UNLISTED in the audit trail.", message);
+        var summary = Assert.Single(SummaryK.Matches(message));
+        Assert.Equal(12, int.Parse(summary.Groups[1].Value));
+        Assert.DoesNotContain("MIM job history lists", message);
+    }
+
     // Issue #10: a job with a warned copy closes COMPLETED_WITH_ISSUES ---------------------------
 
     /// <summary>Seeds a request in the given (terminal) status for a job; returns its key.</summary>

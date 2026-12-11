@@ -285,7 +285,7 @@ public sealed class Orchestrator : BackgroundService
         }
         else
         {
-            var warning = UnlistedWarning(found, total, unlistedModalities);
+            var warning = RequestMessage.UnlistedWarning(found, total, unlistedModalities);
             // A FINISHED COPY with a FailureReason is a warned copy: CloseJobsAsync counts these (Repository.CountWarnedCopiesForJobAsync)
             // to close the job COMPLETED_WITH_ISSUES, so this reason is the job-status signal. No other FINISHED call stores a reason.
             if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, warning, ct))
@@ -305,19 +305,9 @@ public sealed class Orchestrator : BackgroundService
                     mineTotal += total - expected.Count;
                 }
                 if (missing.Count > 0)
-                    await _repo.AppendRequestMessageAsync(r.Key, UnlistedWarning(mineTotal - missing.Count, mineTotal, missing), ct);
+                    await _repo.AppendRequestMessageAsync(r.Key, RequestMessage.UnlistedWarning(mineTotal - missing.Count, mineTotal, missing), ct);
             }
         }
-    }
-
-    /// <summary>The warning for a finished copy whose job history leaves out some series: counts and modalities, no UIDs.</summary>
-    private static string UnlistedWarning(int listed, int total, IEnumerable<string?> unlistedModalities)
-    {
-        var byModality = string.Join(", ", unlistedModalities
-            .GroupBy(m => string.IsNullOrWhiteSpace(m) ? "unknown modality" : m.Trim(), StringComparer.OrdinalIgnoreCase)
-            .OrderBy(g => g.Key, StringComparer.Ordinal)
-            .Select(g => $"{g.Count()} {g.Key}"));
-        return $"MIM job history lists {listed} of {total} series; verify the unlisted series at the destination (unlisted: {byModality}).";
     }
 
     private static SeriesRecord ToSeriesRecord(Dictionary<string, JsonElement> d)
@@ -687,10 +677,11 @@ public sealed class Orchestrator : BackgroundService
             await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Completed, req.Message, ct);
         else
         {
-            // The failure leads; the existing message follows so warnings from finished copies (FinishCopyAsync) stay visible.
-            var failed = $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ", bad.Select(b => b.FailureReason).Distinct());
+            // The failure leads; the existing message follows and its warnings from finished copies (FinishCopyAsync) stay visible,
+            // folded into one summary when everything would pass the Message column's length.
+            var lead = $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ", bad.Select(b => b.FailureReason).Distinct());
             await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
-                string.IsNullOrWhiteSpace(req.Message) ? failed : failed + " " + req.Message, ct);
+                RequestMessage.WithFailureLead(lead, req.Message, RequestMessage.MaxLength), ct);
         }
     }
 

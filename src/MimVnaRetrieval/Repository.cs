@@ -832,17 +832,27 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
             new { copyTransferId }, ct))).ToList();
     }
 
-    /// <summary>Appends a sentence to a request's message (space-separated), leaving its status unchanged.</summary>
-    /// <param name="requestPk">The request.</param>
-    /// <param name="text">The text to append.</param>
+    /// <summary>
+    /// Adds a copy warning to a request's message through <see cref="RequestMessage.Append"/> (space-separated while it fits,
+    /// one summary once it would pass <see cref="RequestMessage.MaxLength"/>), leaving the status unchanged. It reads the
+    /// message, composes in C# and writes it back in one transaction that holds an update lock on the row. The main guarantee
+    /// that no append is lost is the engine lock: one tick runs at a time and only the engine writes a request's Message. The
+    /// row lock is a second guard, so a concurrent writer cannot slip a change between the read and the write.
+    /// </summary>
+    /// <param name="requestPk">The request. Nothing happens if it does not exist.</param>
+    /// <param name="text">The warning sentence to add (from <see cref="RequestMessage.UnlistedWarning"/>).</param>
     /// <param name="ct">Cancels the database call.</param>
     public async Task AppendRequestMessageAsync(long requestPk, string text, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
-        await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Request SET Message = LEFT(CASE WHEN Message IS NULL OR Message = N'' THEN @text ELSE Message + N' ' + @text END, 1000),
-    UpdatedAt = SYSDATETIMEOFFSET()
-WHERE RequestPk = @requestPk", new { requestPk, text }, ct));
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var rows = (await cn.QueryAsync<string?>(Cmd(
+            "SELECT Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK) WHERE RequestPk = @requestPk", new { requestPk }, ct, tx))).ToList();
+        if (rows.Count == 0) return;
+        await cn.ExecuteAsync(Cmd(
+            "UPDATE mvr.Request SET Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
+            new { requestPk, message = RequestMessage.Append(rows[0], text, RequestMessage.MaxLength) }, ct, tx));
+        await tx.CommitAsync(ct);
     }
 
     // ---- Requests / selection ----------------------------------------------------------------
