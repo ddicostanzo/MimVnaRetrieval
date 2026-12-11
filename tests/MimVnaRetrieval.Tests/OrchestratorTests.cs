@@ -437,7 +437,8 @@ public sealed class OrchestratorTests : IAsyncLifetime
         var summary = Assert.Single(SummaryK.Matches(message));
         Assert.Equal(warned, int.Parse(summary.Groups[1].Value));
         Assert.DoesNotContain("MIM job history lists", message);
-        Assert.EndsWith("see COPY_SERIES_UNLISTED in the audit trail.", message);
+        // Each warned copy left one MR series unlisted, so the totals are 12 MR.
+        Assert.EndsWith(" 12 copies list fewer series than requested (unlisted: 12 MR); see COPY_SERIES_UNLISTED in the audit trail.", message);
     }
 
     [Fact]
@@ -459,7 +460,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(RequestStatus.Failed, status);
         Assert.True(message!.Length <= 1000, $"message is {message.Length} characters");
         Assert.StartsWith("1 of 13 copy transfers failed: HTTP_400", message);
-        Assert.EndsWith("see COPY_SERIES_UNLISTED in the audit trail.", message);
+        Assert.EndsWith(" 12 copies list fewer series than requested (unlisted: 12 MR); see COPY_SERIES_UNLISTED in the audit trail.", message);
         var summary = Assert.Single(SummaryK.Matches(message));
         Assert.Equal(12, int.Parse(summary.Groups[1].Value));
         Assert.DoesNotContain("MIM job history lists", message);
@@ -486,7 +487,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await Engine().CloseJobsAsync(CancellationToken.None);
         var status = (await _db.GetJobAsync(job)).Status;
         var detail = await _db.ScalarAsync<string>(
-            "SELECT TOP (1) Detail FROM mvr.AuditEvent WHERE JobId = @job AND EventType LIKE 'JOB[_]%' ORDER BY 1 DESC", new { job });
+            "SELECT TOP (1) Detail FROM mvr.AuditEvent WHERE JobId = @job AND EventType LIKE 'JOB[_]%' ORDER BY AuditEventId DESC", new { job });
         return (status, detail);
     }
 
@@ -561,6 +562,64 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(JobStatus.Completed, status);
         Assert.Equal("COMPLETED=1", detail);
         Assert.DoesNotContain("UNLISTED_COPIES", detail);
+    }
+
+    /// <summary>Issue #16: a warning written by the poll (not seeded by hand) makes the job close with issues.</summary>
+    [Fact]
+    public async Task A_copy_the_poll_finishes_with_a_warning_closes_the_job_with_issues()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        await engine.CloseRequestsAsync(CancellationToken.None);
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.CompletedWithIssues, status);
+        Assert.Equal("COMPLETED=1, UNLISTED_COPIES=1", detail);
+    }
+
+    // Issue #19: cancelling a job keeps the copy warnings already in a request's message ----------
+
+    [Fact]
+    public async Task Cancelling_a_job_puts_job_cancelled_first_and_keeps_the_message_and_its_warnings()
+    {
+        var job = await _db.SeedJobAsync();
+        var (copying, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        var warning = RequestMessage.UnlistedWarning(1, 2, ["MR"]);
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = @m WHERE RequestPk = @copying",
+            new { m = "2 of 2 studies selected (3 series). " + warning, copying });
+        var pending = await RequestWithStatusAsync(job, "R-P", RequestStatus.Pending);
+        var done = await RequestWithStatusAsync(job, "R-D", RequestStatus.Completed);
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = N'1 of 1 studies selected (1 series).' WHERE RequestPk = @done", new { done });
+
+        await _db.CreateRepository().CancelJobWorkAsync(job, CancellationToken.None);
+
+        Assert.Equal((RequestStatus.Cancelled, "Job cancelled. 2 of 2 studies selected (3 series). " + warning), await RequestAsync(copying));
+        Assert.Equal((RequestStatus.Cancelled, "Job cancelled."), await RequestAsync(pending));
+        Assert.Equal((RequestStatus.Completed, "1 of 1 studies selected (1 series)."), await RequestAsync(done));
+    }
+
+    [Fact]
+    public async Task Cancelling_a_job_keeps_a_summary_and_a_copy_finishing_later_still_adds_its_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        var summary = "3 copies list fewer series than requested (unlisted: 3 MR); see COPY_SERIES_UNLISTED in the audit trail.";
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = @summary WHERE RequestPk = @request", new { summary, request });
+
+        await _db.CreateRepository().CancelJobWorkAsync(job, CancellationToken.None);
+        Assert.Equal((RequestStatus.Cancelled, "Job cancelled. " + summary), await RequestAsync(request));
+
+        // The SUBMITTED copy is still tracked; when it finishes with a warning, the summary is updated.
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal((RequestStatus.Cancelled,
+            "Job cancelled. 4 copies list fewer series than requested (unlisted: 4 MR); see COPY_SERIES_UNLISTED in the audit trail."),
+            await RequestAsync(request));
     }
 
     // M-c / L-c ------------------------------------------------------------------------------

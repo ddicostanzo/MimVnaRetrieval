@@ -99,4 +99,5 @@ Docs and gates
 - A `RequestSeries.Unlisted` column, which would let the summary be built from the database and close the crash gap
   where per-request appends are not retried after `MarkTerminalAsync` (user chose text parsing, 2026-12-11).
 - `CancelJobWorkAsync` overwrites request messages with "Job cancelled.", which drops copy warnings on a cancelled job.
-- The CLI `status` line does not show `UNLISTED_COPIES`.
+  Done in #19: the message is "Job cancelled." followed by the existing message.
+- The CLI `status` line does not show `UNLISTED_COPIES`. Done in #19.
