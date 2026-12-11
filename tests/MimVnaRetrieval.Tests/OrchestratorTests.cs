@@ -622,6 +622,27 @@ public sealed class OrchestratorTests : IAsyncLifetime
             await RequestAsync(request));
     }
 
+    [Fact]
+    public async Task Cancelling_a_job_whose_request_message_is_full_folds_the_warnings_and_stays_within_1000()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, _) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        var warnings = string.Join(" ", Enumerable.Repeat(RequestMessage.UnlistedWarning(1, 2, ["MR"]), 8));
+        var note = "Note" + new string('x', 1000 - 1 - warnings.Length - 5) + ".";
+        var full = note + " " + warnings;
+        Assert.Equal(1000, full.Length);
+        await _db.ExecAsync("UPDATE mvr.Request SET Message = @full WHERE RequestPk = @request", new { full, request });
+
+        await _db.CreateRepository().CancelJobWorkAsync(job, CancellationToken.None);
+
+        var (status, message) = await RequestAsync(request);
+        Assert.Equal(RequestStatus.Cancelled, status);
+        Assert.True(message!.Length <= 1000, $"message is {message.Length} characters");
+        Assert.StartsWith("Job cancelled. Notexxx", message);
+        Assert.EndsWith(" 8 copies list fewer series than requested (unlisted: 8 MR); see COPY_SERIES_UNLISTED in the audit trail.", message);
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(job)).Status);
+    }
+
     // M-c / L-c ------------------------------------------------------------------------------
 
     [Fact]

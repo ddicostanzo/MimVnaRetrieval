@@ -189,12 +189,17 @@ public static class Cli
         }
 
         foreach (var j in jobs)
-        {
-            var counts = await repo.GetRequestStatusCountsAsync(j.JobId, ct);
-            Console.WriteLine(StatusLine(j, counts, await repo.CountWarnedCopiesForJobAsync(j.JobId, ct)));
-        }
+            Console.WriteLine(await StatusLineAsync(repo, j, ct));
         return 0;
     }
+
+    /// <summary>Reads a job's request counts and warned copies and formats its <c>status</c> line (<see cref="StatusLine"/>).</summary>
+    /// <param name="repo">The repository.</param>
+    /// <param name="job">The job.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>The line, without a line break.</returns>
+    internal static async Task<string> StatusLineAsync(Repository repo, JobRecord job, CancellationToken ct) =>
+        StatusLine(job, await repo.GetRequestStatusCountsAsync(job.JobId, ct), await repo.CountWarnedCopiesForJobAsync(job.JobId, ct));
 
     /// <summary>One line of the <c>status</c> command: job id, name, status and destination, then the request counts per status,
     /// then <c>UNLISTED_COPIES=n</c> when n is above 0 (as at the end of the job's close-out audit detail).</summary>
