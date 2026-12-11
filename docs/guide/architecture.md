@@ -29,7 +29,7 @@ All code is in `src/MimVnaRetrieval`. Types are public unless noted.
 | Component | File | Responsibility |
 |---|---|---|
 | `Program` and `ServiceSetup` | `Program.cs` | The entry point. If the first argument is a command it runs `Cli`; otherwise it builds the host (Windows service name `MimVnaRetrieval`), registers the two workers and calls `ServiceSetup.Configure`, which binds and validates the options, registers the singletons and sets up the named HTTP client and certificate callback. |
-| `IntakeWorker` | `IntakeWorker.cs` | Background service. Inbox to Processing (stability check), then ingest: size, hash, decode, duplicate check, parse, resolve locations, plan, store, audit. Rejects files with a report. |
+| `IntakeWorker` | `IntakeWorker.cs` | Background service. Inbox to Processing (stability check), then ingest: size, hash, decode, duplicate check, parse, resolve locations, plan, store (the job with its audit events, in one transaction). Rejects files with a report. |
 | `Orchestrator` | `Orchestrator.cs` | Background service, the engine. One tick of eight passes: cancel, poll, reconcile, submit retrievals, select, submit copies, close requests, close jobs and write results. |
 | `JobFileParser`, `JobDefinition`, `JobRow` | `JobFile.cs` | Strict UTF-8 decoding and the parser for the job file format: directives, header, rows, every validation rule and message. Pure logic. Also `KnownDirectives` (the allowed directive names) and `SelectionRules`. |
 | `WindowPlanner` | `JobFile.cs` | Merges the per-request windows of one patient and modality into the smallest set of VNA retrievals. Pure logic. |

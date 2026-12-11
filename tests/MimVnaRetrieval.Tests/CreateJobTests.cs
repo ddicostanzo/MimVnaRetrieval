@@ -49,8 +49,8 @@ public sealed class CreateJobTests : IAsyncLifetime
                 AND Detail = N'2 requests, 1 VNA retrievals, destination ''DST'', owner ''tester''.'", new { jobId }));
         // The accepted event comes first, then the warnings in the order given.
         Assert.Equal("JOB_ACCEPTED|JOB_WARNING:first warning|JOB_WARNING:second warning", await _db.ScalarAsync<string>(
-            @"SELECT STRING_AGG(CASE WHEN EventType = 'JOB_WARNING' THEN EventType + ':' + Detail ELSE EventType END, '|')
-                WITHIN GROUP (ORDER BY AuditEventId) FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
+            @"SELECT COALESCE(STRING_AGG(CASE WHEN EventType = 'JOB_WARNING' THEN EventType + ':' + Detail ELSE EventType END, '|')
+                WITHIN GROUP (ORDER BY AuditEventId), '') FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
     }
 
     [Fact]
@@ -59,7 +59,7 @@ public sealed class CreateJobTests : IAsyncLifetime
         var jobId = await _db.CreateRepository().CreateJobAsync(Job(), Rows, 30, Retrievals, [], Ct);
 
         Assert.Equal("JOB_ACCEPTED", await _db.ScalarAsync<string>(
-            "SELECT STRING_AGG(EventType, '|') FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
+            "SELECT COALESCE(STRING_AGG(EventType, '|'), '') FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
     }
 
     [Theory]
@@ -84,7 +84,7 @@ public sealed class CreateJobTests : IAsyncLifetime
 
         Assert.Equal(1, await CountAsync("Job"));
         Assert.Equal("JOB_ACCEPTED|JOB_WARNING", await _db.ScalarAsync<string>(
-            "SELECT STRING_AGG(EventType, '|') WITHIN GROUP (ORDER BY AuditEventId) FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
+            "SELECT COALESCE(STRING_AGG(EventType, '|') WITHIN GROUP (ORDER BY AuditEventId), '') FROM mvr.AuditEvent WHERE JobId = @jobId", new { jobId }));
     }
 
     [Fact]
