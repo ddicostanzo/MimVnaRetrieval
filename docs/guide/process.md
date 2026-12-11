@@ -140,8 +140,9 @@ accepted stays in Processing until its results are written.
    next cycle.
 6. **Plan.** The retrievals are planned (next section) and a `POST /transfer` body is built for each.
 7. **Store.** In one SQL transaction: the job (`VALIDATED`), one request per row (`PENDING`, with its window), one
-   `RETRIEVE` transfer per planned retrieval (`PENDING`, with the exact body to send) and the links between them.
-   Then the audit events `JOB_ACCEPTED` and one `JOB_WARNING` per warning.
+   `RETRIEVE` transfer per planned retrieval (`PENDING`, with the exact body to send), the links between them, and
+   the audit events `JOB_ACCEPTED` and one `JOB_WARNING` per warning. A failure part-way stores nothing, so the file
+   stays in Processing and is retried at the next cycle.
 
 | Outcome | What happens |
 |---|---|
@@ -234,6 +235,11 @@ one transfer:
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
 | Still active and older than the stall limit | `FAILED` with the reason `Still <status> after n min. The MIM job may still be running; verify in MIM before resubmitting.` The audit event is `TRANSFER_STALLED`. The MIM job is not cancelled. |
 | Otherwise | Only the checked time and MIM status are updated. |
+
+Where a row above names `TRANSFER_FAILED` or `TRANSFER_STALLED`, the `FAILED` status and the audit event are written
+in one transaction. A stop or error part-way writes neither, the transfer stays `SUBMITTED`, and the next tick decides
+again. If the audit event cannot be written at all, the transfer therefore stays `SUBMITTED`, even past the stall
+limit, until the cause is fixed.
 
 The stall limit is `Service:RetrievalStallMinutes` for a retrieval and `Service:CopyStallMinutes` for a copy,
 measured from `SubmittedAt`. In testing a 33-series brain MR window took about 8.5 minutes.
@@ -367,6 +373,10 @@ adjacent windows of one patient), none of the jobs is adopted, and they all coun
 | Nothing adopted, older than the grace period, and at least one possible match exists | **Hold.** Never resubmit, because that could duplicate a transfer. Once older than the stall limit, mark it `FAILED` ("n unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.") and audit `TRANSFER_FAILED`. |
 | Nothing adopted, older than the grace period, no possible match, attempts below `Service:MaxSubmitAttempts` | **Resubmit:** back to `PENDING`, due now, and `RESUBMIT` is audited. |
 | The same, with the attempts used up | `FAILED`: "Submission outcome unknown after n attempts; no matching MIM job found. Check the MIM Assistant service log." Audit `TRANSFER_FAILED`. |
+
+For the last three rows, the status change (`FAILED`, or back to `PENDING`) and its audit event (`TRANSFER_FAILED` or
+`RESUBMIT`) are written in one transaction. A stop or error part-way writes neither, the transfer stays `UNKNOWN`, and
+the next tick decides again.
 
 Age is measured from `SubmittedAt`. The verification plan for this behaviour is in
 [verification of reconciliation](known-limitations.md#verify-reconciliation).

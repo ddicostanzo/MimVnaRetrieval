@@ -320,6 +320,173 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Contains("lists 1 of 2 series", (await RequestAsync(request)).Message);
     }
 
+    // Issue #25: the FAILED mark of a copy with no listed series and its audit event are written together -------
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_copy_with_no_listed_series_submitted()
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        await _db.ExecAsync(@"CREATE TRIGGER mvr.TestFailTransferFailedAudit ON mvr.AuditEvent AFTER INSERT AS
+            IF EXISTS (SELECT 1 FROM inserted WHERE EventType = 'TRANSFER_FAILED') THROW 50000, 'injected failure', 1;");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "8.8"));
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await _db.ExecAsync("DROP TRIGGER mvr.TestFailTransferFailedAudit");
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Contains("lists none of the 2 series", rec.FailureReason);
+        Assert.Equal(1, await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @t AND EventType = 'TRANSFER_FAILED'", new { t }));
+    }
+
+    // The same for the other state changes of a transfer that carry an audit event: a failed audit insert leaves the
+    // transfer as it was, and the next pass writes both -------------------------------------------------------------
+
+    /// <summary>Makes every insert of one audit event type fail, until <see cref="AllowAuditAsync"/>.</summary>
+    private Task FailAuditAsync(string eventType) => _db.ExecAsync($@"CREATE TRIGGER mvr.TestFailAudit ON mvr.AuditEvent AFTER INSERT AS
+        IF EXISTS (SELECT 1 FROM inserted WHERE EventType = '{eventType}') THROW 50000, 'injected failure', 1;");
+
+    private Task AllowAuditAsync() => _db.ExecAsync("DROP TRIGGER mvr.TestFailAudit");
+
+    /// <summary>The details of a transfer's audit events of one type, joined by '|'; empty for none.</summary>
+    private Task<string> AuditDetailsAsync(long t, string eventType) => _db.ScalarAsync<string>(
+        @"SELECT COALESCE(STRING_AGG(Detail, '|') WITHIN GROUP (ORDER BY AuditEventId), '') FROM mvr.AuditEvent
+          WHERE TransferId = @t AND EventType = @eventType", new { t, eventType });
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_transfer_whose_mim_job_failed_submitted()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-F");
+        _mim.Get["job-history/J-F"] = () => (HttpStatusCode.OK, JsonSerializer.Serialize(
+            new { jobId = "J-F", ruleName = Rule, status = "FAILED", failureReason = "synthetic failure" }));
+        await FailAuditAsync("TRANSFER_FAILED");
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await AllowAuditAsync();
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("FAILED", rec.MimStatus);
+        Assert.Equal("FAILED: synthetic failure", rec.FailureReason);
+        Assert.Equal("FAILED: synthetic failure", await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_stalled_transfer_submitted()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-S");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -300, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
+        _mim.Get["job-history/J-S"] = () => (HttpStatusCode.OK, JsonSerializer.Serialize(new { jobId = "J-S", ruleName = Rule, status = "RUNNING" }));
+        await FailAuditAsync("TRANSFER_STALLED");
+        var engine = Engine(); // a retrieval stalls after 240 minutes by default
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await AllowAuditAsync();
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("RUNNING", rec.MimStatus);
+        Assert.StartsWith("Still RUNNING after 30", rec.FailureReason);
+        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_STALLED"));
+        Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_transfer_held_past_the_stall_limit_unknown()
+    {
+        // An active MIM job with no series listed could be this transfer's, so it is held, then failed past the stall limit.
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 300);
+        _mim.RecentActivity["RUNNING"] = new[] { History("J-P", "RUNNING", withSeries: false, minutesAgo: 299) };
+        await FailAuditAsync("TRANSFER_FAILED");
+        var engine = Engine();
+
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await AllowAuditAsync();
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.StartsWith("1 unattributed MIM job(s) could belong to this transfer", rec.FailureReason);
+        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_transfer_due_for_resubmission_unknown()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
+        await FailAuditAsync("RESUBMIT");
+        var engine = Engine();
+
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await AllowAuditAsync();
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Pending, rec.Status);
+        Assert.Equal("No MIM job found after an uncertain submission; resubmitting.", rec.FailureReason);
+        Assert.Equal("Attempt 1 produced no MIM job within 10 min.", await AuditDetailsAsync(t, "RESUBMIT"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_transfer_out_of_attempts_unknown()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 3); // MaxSubmitAttempts is 3 by default
+        await FailAuditAsync("TRANSFER_FAILED");
+        var engine = Engine();
+
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.FailureReason);
+
+        await AllowAuditAsync();
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.StartsWith("Submission outcome unknown after 3 attempts", rec.FailureReason);
+        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+        Assert.Equal("", await AuditDetailsAsync(t, "RESUBMIT"));
+    }
+
     [Fact]
     public async Task A_failed_request_keeps_the_warning_from_its_finished_copy()
     {

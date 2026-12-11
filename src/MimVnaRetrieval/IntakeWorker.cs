@@ -12,8 +12,8 @@ namespace MimVnaRetrieval;
 /// files; a file is moved to Processing as "yyyyMMdd-HHmmss_{name}" only once its size and write time have stayed the same for
 /// FileStableSeconds (any change restarts the wait; a locked file is retried next poll). (2) Ingest each file in Processing,
 /// in name order, that no job row refers to yet: size check, SHA-256, UTF-8 decode, duplicate check by hash, parse and validate,
-/// resolve locations through MIM Assistant, plan the VNA retrievals, then store the job, its requests and its transfers in SQL
-/// and audit JOB_ACCEPTED (plus JOB_WARNING per warning). An accepted file stays in Processing until its results are written,
+/// resolve locations through MIM Assistant, plan the VNA retrievals, then store the job, its requests, its transfers and the
+/// audit events JOB_ACCEPTED (plus JOB_WARNING per warning) in one SQL transaction. An accepted file stays in Processing until its results are written,
 /// then the result writer archives it. A rejected file leaves Processing at once (original to Archive, error report to Rejected).
 /// A transient problem (SQL, I/O, timeout, MIM unreachable) leaves the file in Processing for the next cycle; any other
 /// unexpected error rejects it with a generic message.
@@ -272,10 +272,8 @@ public sealed class IntakeWorker : BackgroundService
             RequestCount = job.Rows.Count
         };
 
-        var jobId = await _repo.CreateJobAsync(newJob, job.Rows, job.WindowDays, retrievals, ct);
-        await _repo.AuditAsync(jobId, null, "JOB_ACCEPTED",
-            $"{job.Rows.Count} requests, {retrievals.Count} VNA retrievals, destination '{job.Destination}', owner '{job.Owner}'.", ct);
-        foreach (var w in parse.Warnings) await _repo.AuditAsync(jobId, null, "JOB_WARNING", w, ct);
+        // CreateJobAsync also writes JOB_ACCEPTED and one JOB_WARNING per warning, in the same transaction as the job (issue #8).
+        var jobId = await _repo.CreateJobAsync(newJob, job.Rows, job.WindowDays, retrievals, parse.Warnings, ct);
 
         _log.LogInformation("Job {JobId} '{JobName}' accepted: {Rows} requests, {Retrievals} retrievals -> {Destination}.",
             jobId, job.JobName, job.Rows.Count, retrievals.Count, job.Destination);

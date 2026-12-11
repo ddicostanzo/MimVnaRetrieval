@@ -144,8 +144,8 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 
 | Event type | Written by | When and what the detail holds |
 |---|---|---|
-| `JOB_ACCEPTED` | `IntakeWorker`, after the job is stored | The number of requests and retrievals, the destination and the owner. |
-| `JOB_WARNING` | `IntakeWorker`, once per parse warning | The warning text (for example a skipped row, an exclude term with `#`, or a lowered `--max-concurrent`). |
+| `JOB_ACCEPTED` | `Repository.CreateJobAsync`, in the same SQL transaction that stores the job | The number of requests and retrievals, the destination and the owner. |
+| `JOB_WARNING` | `Repository.CreateJobAsync`, once per parse warning, in the same SQL transaction that stores the job | The warning text (for example a skipped row, an exclude term with `#`, or a lowered `--max-concurrent`). |
 | `CANCEL_REQUESTED` | `Repository.RequestCancelAsync`, in the same SQL statement that sets the flag | `Requested by DOMAIN\user`: the Windows account that ran `cancel`. Only written if the job was active. |
 | `JOB_CANCELLED` | `Orchestrator`, when it applies a cancellation | That pending work was cancelled and submitted transfers continue to completion. |
 | `JOB_COMPLETED` | `Orchestrator`, when a job closes (`JOB_` plus the job status) | The request counts per status. No copy finished with an unlisted-series warning, so there is no `UNLISTED_COPIES` entry. |
@@ -159,10 +159,15 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `COPY_SERIES_UNLISTED` | `Orchestrator`, when a copy finishes in MIM but its job history leaves out some requested series | How many series were listed and requested, and the unlisted ones by count and modality (no UIDs). The transfer is `FINISHED`. |
 | `MIM_JOB_ID_CONFLICT` | `Orchestrator`, when MIM returns a job ID another transfer already tracks | The job ID and a note that the transfer was not resubmitted. |
 
-How these events are found: the literals passed to `AuditAsync`, the event type inside the SQL statement of
-`CANCEL_REQUESTED`, and `JOB_` plus a terminal job status as the engine builds it. Of the three terminal job statuses,
-only `COMPLETED` and `COMPLETED_WITH_ISSUES` go through that path; `JOB_CANCELLED` is a literal written when the
-cancellation is applied (the job is already `CANCELLED` by then, so it is never closed by the same path).
+`JOB_ACCEPTED`, `JOB_WARNING`, `RESUBMIT`, `TRANSFER_FAILED`, `TRANSFER_STALLED` and `COPY_SERIES_UNLISTED` are
+written in the same SQL transaction as the change they record, so neither exists without the other. The other events
+are written as a separate statement, after any change they record.
+
+How these events are found: the literals passed to `AuditAsync`, the event type inside each SQL statement that
+inserts into `mvr.AuditEvent` (such as `CANCEL_REQUESTED` and `JOB_ACCEPTED`), and `JOB_` plus a terminal job status
+as the engine builds it. Of the three terminal job statuses, only `COMPLETED` and `COMPLETED_WITH_ISSUES` go through
+that path; `JOB_CANCELLED` is a literal written when the cancellation is applied (the job is already `CANCELLED` by
+then, so it is never closed by the same path).
 
 What is **not** audited in `mvr.AuditEvent`: files that are rejected before a job exists (the record is the event log
 line, the report in `Rejected` and the original in `Archive`), and the retrieval and copy work itself (that is the
