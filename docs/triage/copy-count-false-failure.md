@@ -62,5 +62,7 @@ One `/code-review` round over the branch. Fixed:
 
 Each new test was run red against the previous commit's source before the fix.
 
-Deferred (filed as issues): the job still ends `COMPLETED` when copies carry unlisted-series warnings, and many
-warnings on one request are cut at the 1000-character message limit.
+Deferred (filed as issues) and since done: the job ended `COMPLETED` when copies carried unlisted-series warnings
+(issue #10: such a job now closes `COMPLETED_WITH_ISSUES`, with `UNLISTED_COPIES=n` in the audit detail), and many
+warnings on one request were cut at the 1000-character message limit (issue #11: past the limit the warnings are
+replaced by one summary sentence).

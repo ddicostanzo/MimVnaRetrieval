@@ -46,8 +46,8 @@ Your administrator can look it up. The result files appear when the job has fini
 |---|---|
 | `VALIDATED` | The file was accepted. Nothing has been sent to MIM yet. |
 | `RUNNING` | Work is under way: retrieving from the archive, selecting or copying. |
-| `COMPLETED` | Every request finished without a failure and without needing review. |
-| `COMPLETED_WITH_ISSUES` | The job finished, but at least one request is `FAILED` or `REVIEW_REQUIRED`. Open `requests.csv` and look at the `status` and `message` columns. |
+| `COMPLETED` | Every request finished without a failure and without needing review, and no copy finished with an unlisted-series warning. |
+| `COMPLETED_WITH_ISSUES` | The job finished, but at least one request is `FAILED` or `REVIEW_REQUIRED`, or at least one copy finished with the warning that MIM's job history lists fewer series than were requested. Open `requests.csv` and look at the `status` and `message` columns. A request with only that warning stays `COMPLETED`; its message says which series to verify at the destination. |
 | `CANCELLED` | The job was cancelled by an administrator before it finished. |
 
 A `COMPLETED` job can still contain requests with status `NO_MATCH`. No images in the window is an answer, not an

@@ -127,8 +127,9 @@ for that request, so you do not get the wrong study by accident. There are three
 | `MIM returned series with a missing Patient ID or one that differs from the requested MRN; nothing was copied.` | At least one series has no Patient ID, or a Patient ID that does not match your MRN. The service will not risk copying another patient's images. | Usually the archive or MIM holds this patient under a different or merged ID. Ask your administrator to look at the series. (A lost leading zero more often gives `NO_MATCH`, or another patient's images if the shortened MRN exists, so check MRNs before you submit.) The reasons are `MISSING_PATIENT_ID`, `PATIENT_ID_MISMATCH` and `HELD_PATIENT_ID_MISMATCH`. |
 | `MIM returned series without a Study Instance UID, so studies can't be told apart; nothing was copied. Check the series in MIM.` | A series has no Study Instance UID, so the service cannot group series into studies. | Ask your administrator to check the series in MIM. The reason is `REVIEW_NO_STUDY_UID`. |
 
-A job with any request needing review finishes as `COMPLETED_WITH_ISSUES`. The other requests in the job are
-not held up.
+A job with any request needing review finishes as `COMPLETED_WITH_ISSUES`. (So does a job with a `FAILED` request,
+or one where a copy finished with the warning that MIM's job history lists fewer series than were requested.) The
+other requests in the job are not held up.
 
 ## No studies were found
 

@@ -43,7 +43,9 @@ only controls what reaches your destination. With the default `COPY`, the stagin
 ## The life of a request
 
 Each row of your file is a **request**. A request moves through these states. The job is
-`COMPLETED_WITH_ISSUES` if any request ended `FAILED` or `REVIEW_REQUIRED`, and `COMPLETED` otherwise. The
+`COMPLETED_WITH_ISSUES` if any request ended `FAILED` or `REVIEW_REQUIRED`, or if any copy finished with the warning
+that MIM's job history lists fewer series than were requested (the request itself stays `COMPLETED`), and `COMPLETED`
+otherwise. The
 [results guide](results.md#request-statuses) describes each state.
 
 ```mermaid
