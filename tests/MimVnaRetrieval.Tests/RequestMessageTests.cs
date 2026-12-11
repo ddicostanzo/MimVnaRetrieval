@@ -13,10 +13,21 @@ public sealed class RequestMessageTests
         RequestMessage.UnlistedWarning(listed, total, missing);
 
     private static string Summary(int k, string totals) =>
-        $"{k} copies list fewer series than requested (unlisted: {totals}); see COPY_SERIES_UNLISTED in the audit trail.";
+        $"{k} {(k == 1 ? "copy lists" : "copies list")} fewer series than requested (unlisted: {totals}); see COPY_SERIES_UNLISTED in the audit trail.";
 
-    private static int SummaryCount(string message) =>
-        Regex.Matches(message, @"[0-9]+ copies list fewer series than requested").Count;
+    private static readonly Regex SummaryPattern =
+        new(@"(?<k>[0-9]+) (?:copy lists|copies list) fewer series than requested \(unlisted: (?<items>[^)]*)\)");
+
+    private static int SummaryCount(string message) => SummaryPattern.Matches(message).Count;
+
+    /// <summary>k and the sum of the counts in the message's one summary.</summary>
+    private static (long K, long Series) SummaryNumbers(string message)
+    {
+        var m = SummaryPattern.Match(message);
+        Assert.True(m.Success, "no summary in: " + message);
+        var series = m.Groups["items"].Value.Split(", ").Sum(e => long.Parse(e[..e.IndexOf(' ')]));
+        return (long.Parse(m.Groups["k"].Value), series);
+    }
 
     private static int WarningCount(string message) =>
         Regex.Matches(message, @"MIM job history lists [0-9]+ of [0-9]+ series; verify the unlisted series at the destination \(unlisted: [^)]*\)\.").Count;
@@ -162,6 +173,27 @@ public sealed class RequestMessageTests
 
         Assert.Equal("Note. " + Summary(4, "3 CT, 2 MR, 1 PT"), message);
         Assert.Equal(1, SummaryCount(message));
+    }
+
+    [Fact]
+    public void Summary_of_one_copy_reads_copy_lists_and_parses_back()
+    {
+        var w = W(0, 1, "CT");
+        var one = RequestMessage.Append(new string('o', 990), w, Limit);
+        Assert.EndsWith(" 1 copy lists fewer series than requested (unlisted: 1 CT); see COPY_SERIES_UNLISTED in the audit trail.", one);
+
+        var two = RequestMessage.Append("Note. " + Summary(1, "1 CT"), W(0, 1, "MR"), Limit);
+        Assert.Equal("Note. " + Summary(2, "1 CT, 1 MR"), two);
+    }
+
+    [Fact]
+    public void Summary_written_by_an_older_build_as_1_copies_list_still_parses_back()
+    {
+        var legacy = "1 copies list fewer series than requested (unlisted: 1 CT); see COPY_SERIES_UNLISTED in the audit trail.";
+
+        var result = RequestMessage.Append("Note. " + legacy, W(0, 1, "MR"), Limit);
+
+        Assert.Equal("Note. " + Summary(2, "1 CT, 1 MR"), result);
     }
 
     [Fact]
@@ -339,6 +371,33 @@ public sealed class RequestMessageTests
     }
 
     [Fact]
+    public void Append_drops_the_space_a_cut_ends_on_before_the_ellipsis()
+    {
+        var w = W(1, 2, "CT");
+        var summary = Summary(2, "2 CT");
+        var room = Limit - summary.Length - 2;
+        // The cut of `room` characters ends on the space between the two words.
+        var other = new string('o', room - 1) + " " + new string('p', 100);
+
+        var result = RequestMessage.Append(other + " " + w, w, Limit);
+
+        Assert.Equal(new string('o', room - 1) + Ellipsis + " " + summary, result);
+    }
+
+    [Fact]
+    public void Append_gives_the_summary_alone_when_no_other_text_survives_the_cut()
+    {
+        var w = W(1, 2, "CT");
+        var summary = Summary(2, "2 CT");
+
+        // Room for "… " and no character of the other text.
+        Assert.Equal(summary, RequestMessage.Append("Note. " + w, w, summary.Length + 2));
+        Assert.Equal(summary, RequestMessage.Append("Note. " + w, w, summary.Length + 1));
+        // Room for one character, which is kept.
+        Assert.Equal("N" + Ellipsis + " " + summary, RequestMessage.Append("Note. " + w, w, summary.Length + 3));
+    }
+
+    [Fact]
     public void Append_is_never_longer_than_the_limit()
     {
         var w = W(1, 2, "CT");
@@ -477,5 +536,35 @@ public sealed class RequestMessageTests
         Assert.True(result.Length <= Limit);
         Assert.Equal(1, SummaryCount(result));
         Assert.StartsWith("200 copies list fewer series than requested", result);
+    }
+
+    [Fact]
+    public void Summary_keeps_one_other_modalities_entry_as_later_warnings_fold_in()
+    {
+        // Once merged, "n other modalities" parses back as a group; later folds add to it instead of adding a second one.
+        var mods = Enumerable.Range(0, 200).Select(i => $"MODALITY{i:D3}").ToArray();
+        var message = AppendAll(null, mods.Select(m => W(0, 1, m)));
+        message = AppendAll(message, Enumerable.Range(0, 50).Select(i => W(0, 2, $"LATE{i:D2}", "CT")));
+
+        Assert.True(message.Length <= Limit);
+        Assert.Single(Regex.Matches(message, " other modalities"));
+        Assert.Equal((250L, 300L), SummaryNumbers(message));
+    }
+
+    [Fact]
+    public void Lead_keeps_its_first_200_characters_when_the_summary_alone_would_fill_the_limit()
+    {
+        // About 45 distinct 16-character labels: the summary alone is close to 1000 characters.
+        var mods = Enumerable.Range(0, 45).Select(i => $"LONGMODALITY{i:D4}").ToArray();
+        var existing = AppendAll(null, mods.Select(m => W(0, 1, m)));
+        Assert.True(existing.Length > 900, $"set-up: the summary alone is {existing.Length} characters");
+        var lead = "3 of 4 copy transfers failed: " + new string('r', 400);
+
+        var result = RequestMessage.WithFailureLead(lead, existing, Limit);
+
+        Assert.True(result.Length <= Limit, $"{result.Length}");
+        Assert.StartsWith(lead[..200], result);
+        Assert.Equal(1, SummaryCount(result));
+        Assert.Equal((45L, 45L), SummaryNumbers(result));
     }
 }

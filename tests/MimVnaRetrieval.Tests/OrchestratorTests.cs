@@ -412,7 +412,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         }
     }
 
-    private static readonly System.Text.RegularExpressions.Regex SummaryK = new(@"(\d+) copies list fewer series than requested");
+    private static readonly System.Text.RegularExpressions.Regex SummaryK = new(@"(\d+) (?:copy lists|copies list) fewer series than requested");
 
     [Fact]
     public async Task Warnings_past_1000_characters_fold_into_one_summary_of_the_warned_copies()

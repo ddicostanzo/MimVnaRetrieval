@@ -37,11 +37,12 @@ series were unlisted. Two gaps remain:
    whole sentence. To keep the grammar parseable, `UnlistedWarning` reduces each modality label to
    `[A-Za-z0-9 _-]`; a label that ends up empty becomes `unknown modality`. A trailing fragment that matches the start
    of the warning sentence (left by an older build's 1000-character cut) is dropped. Other text is kept as written,
-   in front.
+   in front, except that the spaces around a removed sentence become one space (#15).
 7. **Failure path.** `CloseRequestAsync` uses the same composer. The failure lead comes first, then the request's
    other text, then the warnings in full or as a summary. If it still does not fit, the summary keeps its room and the
    lead and other text are cut to the space left, ending in `…`. The cut lead is the only place a partial sentence
-   may appear.
+   may appear. The summary leaves at least 200 characters for the lead and other text, merging more modalities into
+   "n other modalities" if needed (#15).
 8. **Persistence.** `AppendRequestMessageAsync` reads, composes in C# and writes back in one transaction with
    `UPDLOCK`. The engine lock (one tick at a time, and only the engine writes `Message`) is the main guarantee; the
    row lock is a cheap second guard.
