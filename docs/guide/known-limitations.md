@@ -48,8 +48,8 @@ m series; verify the unlisted series at the destination" and an audit event `COP
 closes `COMPLETED_WITH_ISSUES`, and its `JOB_COMPLETED_WITH_ISSUES` audit detail ends with `UNLISTED_COPIES=n`. Each
 request keeps the warnings for its own series in its message; once the next warning would push the message past 1000
 characters, the warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: n MR, ...);
-see COPY_SERIES_UNLISTED in the audit trail." (k counts the copies that warned about that request's own series), and
-later warnings update it. Check those series in the MIM client. Setting the value back to 1 is not needed for this warning alone. A copy whose history lists none of
+see COPY_SERIES_UNLISTED in the audit trail." (k counts the copies that warned about that request's own series;
+"1 copy lists" when k is 1), and later warnings update it. Check those series in the MIM client. Setting the value back to 1 is not needed for this warning alone. A copy whose history lists none of
 the requested series still ends `FAILED`.
 
 ### Event rules on the receiver AE {#verify-event-rules}

@@ -7,7 +7,10 @@ namespace MimVnaRetrieval;
 /// Pure composer for a request's message (no database). It builds the unlisted-series warning of a finished copy,
 /// appends warnings while they fit, and past the limit replaces every warning by one summary sentence. It recognises
 /// warnings, and its own summary, only by an anchored regex over the whole sentence; everything else is "other text"
-/// and is kept as written. Messages hold counts and modality codes only, never UIDs or patient data.
+/// and is kept as written, except that the spaces around a removed sentence, and at either end, become one space or
+/// none. Messages hold counts and modality codes only, never UIDs or patient data. Once modalities are merged into
+/// "n other modalities", later totals for a modality inside that entry are approximate: its new series are counted
+/// under its own label while its earlier ones stay in the merged entry. k and the sum of the counts stay exact.
 /// </summary>
 internal static class RequestMessage
 {
@@ -16,6 +19,11 @@ internal static class RequestMessage
 
     private const string Ellipsis = "…";
     private const string UnknownModality = "unknown modality";
+    private const string OtherModalities = "other modalities";
+
+    // On the failure path, the summary is shrunk (folding modalities into "other modalities" sooner) so that at least this
+    // much of the lead and other text survives next to it.
+    private const int MinLeadRoom = 200;
 
     private const string WarningHead = "MIM job history lists ";
     private const string WarningMid = " of ";
@@ -31,7 +39,7 @@ internal static class RequestMessage
         RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
 
     private static readonly Regex SummarySentence = new(
-        @"(?<!\S)(?<k>[0-9]{1,9}) copies list fewer series than requested \(unlisted: (?<items>" + Items +
+        @"(?<!\S)(?<k>[0-9]{1,9}) (?:copy lists|copies list) fewer series than requested \(unlisted: (?<items>" + Items +
         @")\); see COPY_SERIES_UNLISTED in the audit trail\.(?!\S)",
         RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
 
@@ -76,7 +84,7 @@ internal static class RequestMessage
         var parsed = Parse(combined);
         if (!parsed.HasSummary && combined.Length <= limit)
             return combined;
-        return Fold(parsed, parsed.Other, limit);
+        return Fold(parsed, parsed.Other, limit, limit);
     }
 
     /// <summary>Composes the message of a request whose copies failed: the lead first, then its other text, then its warnings.</summary>
@@ -85,8 +93,10 @@ internal static class RequestMessage
     /// <param name="limit">The longest message allowed (<see cref="MaxLength"/>).</param>
     /// <returns>
     /// The lead, the other text, then the warnings in full when nothing is summarised and all of it fits. Otherwise the
-    /// warnings (and any summary) become one summary that keeps its room, and the lead plus the other text are cut as one
-    /// string, at the end, ending in an ellipsis. The result is never longer than <paramref name="limit"/>.
+    /// warnings (and any summary) become one summary, and the lead plus the other text are cut as one string, at the end,
+    /// ending in an ellipsis. The summary takes the room it needs except the first 200 characters of the lead and other
+    /// text: if it would leave less, its least frequent modalities are folded into "other modalities" sooner. The result
+    /// is never longer than <paramref name="limit"/>.
     /// </returns>
     internal static string WithFailureLead(string lead, string? existing, int limit)
     {
@@ -100,46 +110,57 @@ internal static class RequestMessage
             if (parsed.Warnings.Count == 0)
                 return Ellipsize(full, limit);
         }
-        return Fold(parsed, head, limit);
+        // Keep the head whole (plus its space) when it is short, else MinLeadRoom characters plus "… ".
+        var reserve = head.Length <= MinLeadRoom ? head.Length + 1 : MinLeadRoom + 2;
+        return Fold(parsed, head, limit, limit - reserve);
     }
 
-    // The result when the warnings become one summary: "<other> <summary>", the other text cut to the space left.
-    private static string Fold(Parsed parsed, string other, int limit)
+    // The result when the warnings become one summary: "<other> <summary>", the other text cut to the space left. The
+    // summary aims at summaryTarget characters (see BuildSummary); the result is never longer than limit.
+    private static string Fold(Parsed parsed, string other, int limit, int summaryTarget)
     {
         if (!parsed.HasSummary && parsed.Warnings.Count == 0)
             return other.Length <= limit ? other : Ellipsize(other, limit);
 
-        var summary = BuildSummary(parsed.Count, parsed.Totals, limit);
+        var summary = BuildSummary(parsed.Count, parsed.Totals, summaryTarget, limit);
         if (other.Length == 0)
             return summary;
         if (other.Length + 1 + summary.Length <= limit)
             return other + " " + summary;
-        var room = limit - summary.Length - 2;
-        return room < 0 ? summary : Cut(other, room) + Ellipsis + " " + summary;
+        var cut = Cut(other, limit - summary.Length - 2).TrimEnd();
+        return cut.Length == 0 ? summary : cut + Ellipsis + " " + summary;
     }
 
-    // "<k> copies list fewer series ... trail." with the totals sorted ordinal by label. If even the summary alone is too
-    // long, the least frequent groups are merged into one "other modalities" entry, keeping k and the sum of the counts.
-    private static string BuildSummary(long k, List<(string Label, long Count)> totals, int limit)
+    // "<k> copies list fewer series ... trail." with the totals sorted ordinal by label. If the summary is longer than
+    // target, the least frequent groups are merged into one "other modalities" entry, keeping k and the sum of the
+    // counts; an "other modalities" entry parsed back from an earlier merge always joins that merged entry. If even the
+    // fully merged form is longer than target it is used as long as it fits limit (cut to limit as a last resort).
+    private static string BuildSummary(long k, List<(string Label, long Count)> totals, int target, int limit)
     {
         var summary = Format(k, totals);
-        if (summary.Length <= limit)
+        if (summary.Length <= target)
             return summary;
 
-        var byWeight = totals.OrderByDescending(t => t.Count).ThenBy(t => t.Label, StringComparer.Ordinal).ToList();
+        var merged = totals.Where(t => IsOtherModalities(t.Label)).Sum(t => t.Count);
+        var byWeight = totals.Where(t => !IsOtherModalities(t.Label))
+            .OrderByDescending(t => t.Count).ThenBy(t => t.Label, StringComparer.Ordinal).ToList();
         for (var keep = byWeight.Count - 1; keep >= 0; keep--)
         {
             var shown = byWeight.Take(keep).ToList();
-            shown.Add(("other modalities", byWeight.Skip(keep).Sum(t => t.Count)));
+            shown.Add((OtherModalities, merged + byWeight.Skip(keep).Sum(t => t.Count)));
             summary = Format(k, shown);
-            if (summary.Length <= limit)
+            if (summary.Length <= target)
                 return summary;
         }
-        return Cut(summary, limit);
+        return summary.Length <= limit ? summary : Cut(summary, limit);
     }
 
+    private static bool IsOtherModalities(string label) =>
+        string.Equals(label, OtherModalities, StringComparison.OrdinalIgnoreCase);
+
+    // The regex also accepts "1 copies list", which builds before the singular wrote.
     private static string Format(long k, IEnumerable<(string Label, long Count)> totals) =>
-        $"{k} copies list fewer series than requested (unlisted: " +
+        $"{k} {(k == 1 ? "copy lists" : "copies list")} fewer series than requested (unlisted: " +
         string.Join(", ", totals.OrderBy(t => t.Label, StringComparer.Ordinal).Select(t => $"{t.Count} {t.Label}")) +
         "); see COPY_SERIES_UNLISTED in the audit trail.";
 
