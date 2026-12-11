@@ -222,6 +222,26 @@ public sealed class RequestMessageTests
 
     // ---- Append: fragments from an older build --------------------------------------------
 
+    /// <summary>Pads "Note…." in front of <paramref name="tail"/> so the message is exactly 1000 characters, as an older build's LEFT(…, 1000) cut left it.</summary>
+    private static (string Other, string Message) CutByOlderBuild(string tail)
+    {
+        var other = "Note" + new string('x', Limit - tail.Length - 5) + ".";
+        var message = other + tail;
+        Assert.Equal(Limit, message.Length);
+        return (other, message);
+    }
+
+    [Theory]
+    [InlineData("Sent via MIM")]
+    [InlineData("Plan M")]
+    [InlineData("Staged in MIM job")]
+    public void Append_keeps_other_text_that_ends_like_the_start_of_a_warning(string text)
+    {
+        var w = W(1, 2, "CT");
+        Assert.Equal(text + " " + w, RequestMessage.Append(text, w, Limit));
+        Assert.Equal("Lead. " + text, RequestMessage.WithFailureLead("Lead.", text, Limit));
+    }
+
     [Theory]
     [InlineData("M")]
     [InlineData("MIM job history lists ")]
@@ -234,11 +254,13 @@ public sealed class RequestMessageTests
     {
         var w1 = W(1, 2, "CT");
         var w2 = W(0, 1, "MR");
-        var existing = "Note. " + w1 + " " + fragment;
+        var (other, existing) = CutByOlderBuild(" " + w1 + " " + w1 + " " + fragment);
 
         var result = RequestMessage.Append(existing, w2, Limit);
 
-        Assert.Equal("Note. " + w1 + " " + w2, result);
+        // The fragment is gone; the new warning is appended when it fits, otherwise all three fold into one summary.
+        var appended = other + " " + w1 + " " + w1 + " " + w2;
+        Assert.Equal(appended.Length <= Limit ? appended : other + " " + Summary(3, "2 CT, 1 MR"), result);
     }
 
     [Fact]
@@ -246,12 +268,11 @@ public sealed class RequestMessageTests
     {
         var w = W(0, 1, "CT");
         var fragment = "MIM job history lists 9 of 9 series; verify the unlisted series at the destination (unlisted: 5 PT, 4 ";
-        var existing = "Note. " + string.Join(" ", Enumerable.Repeat(w, 8)) + " " + fragment;
-        Assert.True(existing.Length <= Limit);
+        var (other, existing) = CutByOlderBuild(" " + string.Join(" ", Enumerable.Repeat(w, 8)) + " " + fragment);
 
         var result = RequestMessage.Append(existing, W(0, 1, "MR"), 900);
 
-        Assert.Equal("Note. " + Summary(9, "8 CT, 1 MR"), result);
+        Assert.Equal(other + " " + Summary(9, "8 CT, 1 MR"), result);
     }
 
     [Fact]
@@ -412,9 +433,13 @@ public sealed class RequestMessageTests
     public void Lead_drops_a_trailing_fragment_and_counts_nothing_for_it()
     {
         var w = W(1, 2, "CT");
-        var result = RequestMessage.WithFailureLead("Lead.", "Note. " + w + " MIM job history lists 4 of", Limit);
+        var (other, existing) = CutByOlderBuild(" " + w + " " + w + " MIM job history lists 4 of");
 
-        Assert.Equal("Lead. Note. " + w, result);
+        var result = RequestMessage.WithFailureLead("Lead.", existing, Limit);
+
+        var full = "Lead. " + other + " " + w + " " + w;
+        Assert.True(full.Length <= Limit, "set-up: the lead and both warnings fit once the fragment is gone");
+        Assert.Equal(full, result);
     }
 
     [Fact]

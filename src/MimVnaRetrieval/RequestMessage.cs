@@ -191,9 +191,12 @@ internal static class RequestMessage
         return new Parsed(other, hasSummary, k, totals, warnings);
     }
 
-    // Removes a trailing cut-off warning (and the space before it), left by an older build's 1000-character cut.
+    // Removes a trailing cut-off warning (and the space before it), left by an older build's 1000-character cut. Only a
+    // message at that cut can end in one, so shorter text is returned unchanged: other text ending in "MIM" keeps it.
     private static string DropFragment(string text)
     {
+        if (text.Length < MaxLength)
+            return text;
         for (var i = 0; i < text.Length; i++)
         {
             if (text[i] != 'M' || (i > 0 && !char.IsWhiteSpace(text[i - 1])))
