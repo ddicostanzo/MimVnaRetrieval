@@ -286,6 +286,8 @@ public sealed class Orchestrator : BackgroundService
         else
         {
             var warning = UnlistedWarning(found, total, unlistedModalities);
+            // A FINISHED COPY with a FailureReason is a warned copy: CloseJobsAsync counts these (Repository.CountWarnedCopiesForJobAsync)
+            // to close the job COMPLETED_WITH_ISSUES, so this reason is the job-status signal. No other FINISHED call stores a reason.
             if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, warning, ct))
                 return;
             await _repo.AuditAsync(t.JobId, t.TransferId, "COPY_SERIES_UNLISTED", warning, ct);
@@ -693,7 +695,13 @@ public sealed class Orchestrator : BackgroundService
     }
 
     // 8 ----------------------------------------------------------------------------------------
-    private async Task CloseJobsAsync(CancellationToken ct)
+    /// <summary>
+    /// Pass 8: closes every VALIDATED or RUNNING job whose requests are all terminal and which has no transfer in flight, then
+    /// writes the result files of finished jobs. The job is COMPLETED_WITH_ISSUES when any request is FAILED or REVIEW_REQUIRED,
+    /// or when any copy finished with an unlisted-series warning; the audit detail then ends with UNLISTED_COPIES=n.
+    /// </summary>
+    /// <param name="ct">Cancels the database calls.</param>
+    internal async Task CloseJobsAsync(CancellationToken ct)
     {
         foreach (var job in await _repo.GetJobsByStatusAsync(new[] { JobStatus.Validated, JobStatus.Running }, ct))
         {
@@ -701,11 +709,13 @@ public sealed class Orchestrator : BackgroundService
             if (await _repo.CountActiveTransfersForJobAsync(job.JobId, ct) > 0) continue;
 
             var counts = await _repo.GetRequestStatusCountsAsync(job.JobId, ct);
-            bool issues = counts.ContainsKey(RequestStatus.Failed) || counts.ContainsKey(RequestStatus.Review);
+            var warnedCopies = await _repo.CountWarnedCopiesForJobAsync(job.JobId, ct);
+            bool issues = counts.ContainsKey(RequestStatus.Failed) || counts.ContainsKey(RequestStatus.Review) || warnedCopies > 0;
             var status = issues ? JobStatus.CompletedWithIssues : JobStatus.Completed;
+            var detail = string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}"));
+            if (warnedCopies > 0) detail += (detail.Length > 0 ? ", " : "") + $"UNLISTED_COPIES={warnedCopies}";
             await _repo.CompleteJobAsync(job.JobId, status, ct);
-            await _repo.AuditAsync(job.JobId, null, "JOB_" + status,
-                string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}")), ct);
+            await _repo.AuditAsync(job.JobId, null, "JOB_" + status, detail, ct);
             _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
         }
 

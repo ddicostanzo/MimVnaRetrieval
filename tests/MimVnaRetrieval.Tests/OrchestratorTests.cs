@@ -307,6 +307,104 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(TransferStatus.Failed, (await _db.GetTransferRecordAsync(t)).Status);
     }
 
+    // Issue #10: a job with a warned copy closes COMPLETED_WITH_ISSUES ---------------------------
+
+    /// <summary>Seeds a request in the given (terminal) status for a job; returns its key.</summary>
+    private async Task<long> RequestWithStatusAsync(long jobId, string requestId, string status) =>
+        await _db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, @requestId, 2, 'SYNTH0001', '2016-02-01', '2016-01-01', '2016-03-01', @status)",
+            new { jobId, requestId, status });
+
+    /// <summary>Seeds a FINISHED transfer of the given kind with a FailureReason (the copy-warning shape) and links it to a request.</summary>
+    private async Task<long> FinishedTransferWithReasonAsync(long jobId, long request, string kind, string? reason)
+    {
+        var t = await _db.SeedTransferAsync(jobId, TransferStatus.Finished, kind);
+        await _db.ExecAsync("UPDATE mvr.Transfer SET RequestPk = @request, FailureReason = @reason WHERE TransferId = @t", new { request, reason, t });
+        return t;
+    }
+
+    private async Task<(string Status, string Detail)> ClosedJobAsync(long job)
+    {
+        await Engine().CloseJobsAsync(CancellationToken.None);
+        var status = (await _db.GetJobAsync(job)).Status;
+        var detail = await _db.ScalarAsync<string>(
+            "SELECT TOP (1) Detail FROM mvr.AuditEvent WHERE JobId = @job AND EventType LIKE 'JOB[_]%' ORDER BY 1 DESC", new { job });
+        return (status, detail);
+    }
+
+    [Fact]
+    public async Task A_completed_job_with_a_warned_copy_closes_with_issues_and_counts_it()
+    {
+        var job = await _db.SeedJobAsync();
+        var request = await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FinishedTransferWithReasonAsync(job, request, "COPY", "MIM job history lists 1 of 2 series; 1 MR not listed.");
+
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.CompletedWithIssues, status);
+        Assert.Equal("COMPLETED=1, UNLISTED_COPIES=1", detail);
+        Assert.Equal(1, await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE JobId = @job AND EventType = 'JOB_COMPLETED_WITH_ISSUES'", new { job }));
+    }
+
+    [Fact]
+    public async Task One_warned_copy_shared_by_two_requests_counts_once()
+    {
+        var job = await _db.SeedJobAsync();
+        var a = await RequestWithStatusAsync(job, "R-A", RequestStatus.Completed);
+        var b = await RequestWithStatusAsync(job, "R-B", RequestStatus.Completed);
+        var t = await FinishedTransferWithReasonAsync(job, a, "COPY", "MIM job history lists 1 of 3 series; 2 MR not listed.");
+        await SeriesForCopyAsync(a, t, "9.1");
+        await SeriesForCopyAsync(b, t, "9.2");
+
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.CompletedWithIssues, status);
+        Assert.Equal("COMPLETED=2, UNLISTED_COPIES=1", detail);
+    }
+
+    [Fact]
+    public async Task A_warned_copy_and_a_failed_request_report_both()
+    {
+        var job = await _db.SeedJobAsync();
+        var ok = await RequestWithStatusAsync(job, "R-OK", RequestStatus.Completed);
+        await RequestWithStatusAsync(job, "R-BAD", RequestStatus.Failed);
+        await FinishedTransferWithReasonAsync(job, ok, "COPY", "MIM job history lists 1 of 2 series; 1 MR not listed.");
+
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.CompletedWithIssues, status);
+        Assert.Contains("FAILED=1", detail);
+        Assert.EndsWith(", UNLISTED_COPIES=1", detail);
+    }
+
+    [Fact]
+    public async Task A_finished_retrieve_with_a_reason_does_not_make_the_job_complete_with_issues()
+    {
+        var job = await _db.SeedJobAsync();
+        var request = await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FinishedTransferWithReasonAsync(job, request, "RETRIEVE", "A reason on a RETRIEVE is not a copy warning.");
+
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.Completed, status);
+        Assert.Equal("COMPLETED=1", detail);
+    }
+
+    [Fact]
+    public async Task A_job_without_warned_copies_closes_completed_with_the_detail_unchanged()
+    {
+        var job = await _db.SeedJobAsync();
+        var request = await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FinishedTransferWithReasonAsync(job, request, "COPY", null);
+
+        var (status, detail) = await ClosedJobAsync(job);
+
+        Assert.Equal(JobStatus.Completed, status);
+        Assert.Equal("COMPLETED=1", detail);
+        Assert.DoesNotContain("UNLISTED_COPIES", detail);
+    }
+
     // M-c / L-c ------------------------------------------------------------------------------
 
     [Fact]

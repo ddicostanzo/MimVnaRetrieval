@@ -9,8 +9,10 @@ public static class JobStatus
 {
     /// <summary>
     /// Job status text stored in mvr.Job.Status. VALIDATED: accepted by intake, nothing submitted yet. RUNNING: the first transfer
-    /// was claimed (set by SetJobRunningAsync). COMPLETED: every request is terminal with no FAILED or REVIEW_REQUIRED request.
-    /// COMPLETED_WITH_ISSUES: finished with at least one FAILED or REVIEW_REQUIRED request. CANCELLED: cancelled by an operator.
+    /// was claimed (set by SetJobRunningAsync). COMPLETED: every request is terminal with no FAILED or REVIEW_REQUIRED request
+    /// and no warned copy. COMPLETED_WITH_ISSUES: finished with at least one FAILED or REVIEW_REQUIRED request, or at least one
+    /// warned copy (a FINISHED COPY transfer whose FailureReason holds an unlisted-series warning; CountWarnedCopiesForJobAsync).
+    /// CANCELLED: cancelled by an operator.
     /// </summary>
     public const string Validated = "VALIDATED", Running = "RUNNING", Completed = "COMPLETED",
                         CompletedWithIssues = "COMPLETED_WITH_ISSUES", Cancelled = "CANCELLED";
@@ -595,6 +597,21 @@ UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE
     }
 
     // ---- Transfers ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// Counts a job's warned copies: COPY transfers that are FINISHED and carry a FailureReason (the unlisted-series warning
+    /// stored by the orchestrator). A copy shared by several requests is one transfer and counts once.
+    /// </summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The number of warned copy transfers.</returns>
+    public async Task<int> CountWarnedCopiesForJobAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(
+            "SELECT COUNT(1) FROM mvr.Transfer WHERE JobId = @jobId AND Kind = 'COPY' AND Status = 'FINISHED' AND FailureReason IS NOT NULL",
+            new { jobId }, ct));
+    }
 
     /// <summary>Counts transfers of one kind that are in flight (SUBMITTED or UNKNOWN), across all jobs. Used to enforce the global concurrency cap.</summary>
     /// <param name="kind">RETRIEVE or COPY.</param>
