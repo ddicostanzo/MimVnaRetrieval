@@ -258,6 +258,68 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.True(string.IsNullOrEmpty(bMessage), bMessage);
     }
 
+    // Issue #14: the warned-copy mark, its audit event and the request warnings are written together -------------
+
+    [Fact]
+    public async Task A_failed_request_warning_leaves_the_copy_submitted_with_nothing_written()
+    {
+        // Two requests share the copy and both have unlisted series; writing the second request's warning fails.
+        var job = await _db.SeedJobAsync();
+        var (a, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        var b = await CopyingRequestAsync(job, "R-B");
+        await SeriesForCopyAsync(b, t, "9.1", "9.3");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET ExpectedSeriesCount = 3 WHERE TransferId = @t", new { t });
+        var failing = Math.Max(a, b);
+        await _db.ExecAsync($@"CREATE TRIGGER mvr.TestFailRequestUpdate ON mvr.Request AFTER UPDATE AS
+            IF EXISTS (SELECT 1 FROM inserted WHERE RequestPk = {failing}) THROW 50000, 'injected failure', 1;");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1")); // A misses 9.2, B misses 9.3
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Submitted, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal(0, await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @t AND EventType = 'COPY_SERIES_UNLISTED'", new { t }));
+        Assert.Null((await RequestAsync(a)).Message);
+        Assert.Null((await RequestAsync(b)).Message);
+
+        await _db.ExecAsync("DROP TRIGGER mvr.TestFailRequestUpdate");
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Finished, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal(1, await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @t AND EventType = 'COPY_SERIES_UNLISTED'", new { t }));
+        foreach (var r in new[] { a, b })
+        {
+            var message = (await RequestAsync(r)).Message ?? "";
+            Assert.Equal(1, message.Split("lists 1 of 2 series").Length - 1);
+        }
+    }
+
+    [Fact]
+    public async Task A_failed_unlisted_audit_leaves_the_copy_submitted_with_nothing_written()
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        await _db.ExecAsync(@"CREATE TRIGGER mvr.TestFailUnlistedAudit ON mvr.AuditEvent AFTER INSERT AS
+            IF EXISTS (SELECT 1 FROM inserted WHERE EventType = 'COPY_SERIES_UNLISTED') THROW 50000, 'injected failure', 1;");
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Null((await RequestAsync(request)).Message);
+
+        await _db.ExecAsync("DROP TRIGGER mvr.TestFailUnlistedAudit");
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        Assert.Equal(TransferStatus.Finished, (await _db.GetTransferAsync(t)).Status);
+        Assert.Contains("lists 1 of 2 series", (await RequestAsync(request)).Message);
+    }
+
     [Fact]
     public async Task A_failed_request_keeps_the_warning_from_its_finished_copy()
     {

@@ -109,4 +109,47 @@ public sealed class TransferStateGuardTests(LocalDbFixture db)
 
         Assert.True(await repo.MarkSubmittedAsync(transferId, current, "mim-" + Guid.NewGuid().ToString("N"), null, Ct));
     }
+
+    [Fact]
+    public async Task FinishWarnedCopy_with_the_current_claim_writes_everything()
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId, kind: "COPY");
+        var requestPk = await db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, 'R-1', 2, 'SYNTH0001', '2016-02-01', '2016-01-01', '2016-03-01', 'COPYING')", new { jobId });
+        var claim = await repo.BeginSubmitAsync(transferId, Ct);
+        Assert.True(await repo.MarkSubmittedAsync(transferId, claim, "mim-" + Guid.NewGuid().ToString("N"), null, Ct));
+
+        Assert.True(await repo.FinishWarnedCopyAsync(jobId, transferId, claim, 1, "copy warning", [(requestPk, "request warning")], Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(TransferStatus.Finished, rec.Status);
+        Assert.Equal("copy warning", rec.FailureReason);
+        Assert.Equal(1, await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @transferId AND EventType = 'COPY_SERIES_UNLISTED'", new { transferId }));
+        Assert.Equal("request warning", await db.ScalarAsync<string>("SELECT Message FROM mvr.Request WHERE RequestPk = @requestPk", new { requestPk }));
+    }
+
+    /// <summary>Issue #14: a stale writer of a warned copy writes neither the mark, the audit event nor the request warning.</summary>
+    [Theory]
+    [InlineData("SUBMITTED", true)]   // in flight, but the caller's claim is not the row's
+    [InlineData("FINISHED", false)]   // already terminal
+    public async Task FinishWarnedCopy_by_a_stale_writer_writes_nothing(string fromStatus, bool wrongClaim)
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId, fromStatus, "COPY");
+        var requestPk = await db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, 'R-1', 2, 'SYNTH0001', '2016-02-01', '2016-01-01', '2016-03-01', 'COPYING')", new { jobId });
+        Guid? claim = wrongClaim ? Guid.NewGuid() : null;
+
+        Assert.False(await repo.FinishWarnedCopyAsync(jobId, transferId, claim, 1, "warning", [(requestPk, "warning")], Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(fromStatus, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Equal(0, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @transferId", new { transferId }));
+        Assert.Equal(1, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.Request WHERE RequestPk = @requestPk AND Message IS NULL", new { requestPk }));
+    }
 }
