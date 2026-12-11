@@ -230,11 +230,16 @@ one transfer:
 | Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
 | Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
 | Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: j MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Once the next warning would push a request's message past 1000 characters, all its warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: j MR, ...); see COPY_SERIES_UNLISTED in the audit trail.", where k is the number of copies that warned about this request's own series ("1 copy lists ..." when k is 1) and each j is a count of unlisted series; later warnings update that sentence. The sentence goes after the request's other text; if both together would pass the limit, the other text is cut (ending in "…") and the sentence is kept whole. If the sentence alone would pass the limit, its least frequent modalities are merged into one "j other modalities" entry, which later merges add to; from then on the per-modality totals are approximate, while k and the sum of the counts stay exact. The transfer status, the audit event and the request warnings are written in one transaction, so a stop or error part-way writes none of them and the next poll settles the copy again. The job closes `COMPLETED_WITH_ISSUES` (see [Close-out](#close-out)). Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
-| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. The transfer status and the audit event are written in one transaction, so a stop or error part-way writes neither and the next poll settles the copy again. |
+| Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. |
 | Every job is `FINISHED`, copy with no stored series (`mvr.RequestSeries`) | Compared by count with `ExpectedSeriesCount`: `FAILED` with "MIM finished but matched only n of m series in the staging list." when fewer are listed, otherwise `FINISHED`. |
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
 | Still active and older than the stall limit | `FAILED` with the reason `Still <status> after n min. The MIM job may still be running; verify in MIM before resubmitting.` The audit event is `TRANSFER_STALLED`. The MIM job is not cancelled. |
 | Otherwise | Only the checked time and MIM status are updated. |
+
+Where a row above names `TRANSFER_FAILED` or `TRANSFER_STALLED`, the `FAILED` status and the audit event are written
+in one transaction. A stop or error part-way writes neither, the transfer stays `SUBMITTED`, and the next tick decides
+again. If the audit event cannot be written at all, the transfer therefore stays `SUBMITTED`, even past the stall
+limit, until the cause is fixed.
 
 The stall limit is `Service:RetrievalStallMinutes` for a retrieval and `Service:CopyStallMinutes` for a copy,
 measured from `SubmittedAt`. In testing a 33-series brain MR window took about 8.5 minutes.
@@ -368,6 +373,10 @@ adjacent windows of one patient), none of the jobs is adopted, and they all coun
 | Nothing adopted, older than the grace period, and at least one possible match exists | **Hold.** Never resubmit, because that could duplicate a transfer. Once older than the stall limit, mark it `FAILED` ("n unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.") and audit `TRANSFER_FAILED`. |
 | Nothing adopted, older than the grace period, no possible match, attempts below `Service:MaxSubmitAttempts` | **Resubmit:** back to `PENDING`, due now, and `RESUBMIT` is audited. |
 | The same, with the attempts used up | `FAILED`: "Submission outcome unknown after n attempts; no matching MIM job found. Check the MIM Assistant service log." Audit `TRANSFER_FAILED`. |
+
+For the last three rows, the status change (`FAILED`, or back to `PENDING`) and its audit event (`TRANSFER_FAILED` or
+`RESUBMIT`) are written in one transaction. A stop or error part-way writes neither, the transfer stays `UNKNOWN`, and
+the next tick decides again.
 
 Age is measured from `SubmittedAt`. The verification plan for this behaviour is in
 [verification of reconciliation](known-limitations.md#verify-reconciliation).

@@ -215,4 +215,82 @@ public sealed class TransferStateGuardTests(LocalDbFixture db)
         Assert.Null(rec.FailureReason);
         Assert.Equal(0, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @transferId", new { transferId }));
     }
+
+    [Fact]
+    public async Task FailStalledTransferWithAudit_with_the_current_claim_writes_the_mark_and_a_stalled_event()
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId);
+        var claim = await repo.BeginSubmitAsync(transferId, Ct);
+        Assert.True(await repo.MarkSubmittedAsync(transferId, claim, "mim-" + Guid.NewGuid().ToString("N"), null, Ct));
+
+        Assert.True(await repo.FailStalledTransferWithAuditAsync(jobId, transferId, claim, "RUNNING", "stalled", Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("RUNNING", rec.MimStatus);
+        Assert.Equal("stalled", rec.FailureReason);
+        Assert.Equal(1, await db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.Transfer WHERE TransferId = @transferId AND SeriesCount IS NULL AND CompletedAt IS NOT NULL", new { transferId }));
+        Assert.Equal("TRANSFER_STALLED:stalled", await db.ScalarAsync<string>(
+            "SELECT COALESCE(STRING_AGG(EventType + ':' + Detail, '|'), '') FROM mvr.AuditEvent WHERE JobId = @jobId AND TransferId = @transferId",
+            new { jobId, transferId }));
+    }
+
+    [Theory]
+    [InlineData("SUBMITTED", true)]   // in flight, but the caller's claim is not the row's
+    [InlineData("FAILED", false)]     // already terminal
+    public async Task FailStalledTransferWithAudit_by_a_stale_writer_writes_nothing(string fromStatus, bool wrongClaim)
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId, fromStatus);
+        Guid? claim = wrongClaim ? Guid.NewGuid() : null;
+
+        Assert.False(await repo.FailStalledTransferWithAuditAsync(jobId, transferId, claim, "RUNNING", "stale writer", Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(fromStatus, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Equal(0, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @transferId", new { transferId }));
+    }
+
+    [Fact]
+    public async Task RequeueWithAudit_with_the_current_claim_requeues_and_writes_a_resubmit_event()
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId);
+        var claim = await repo.BeginSubmitAsync(transferId, Ct); // UNKNOWN, Attempts 1
+
+        Assert.True(await repo.RequeueWithAuditAsync(jobId, transferId, claim, DateTimeOffset.Now, "requeue reason", "audit detail", Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(TransferStatus.Pending, rec.Status);
+        Assert.Equal(1, rec.Attempts);
+        Assert.NotNull(rec.NextAttemptAt);
+        Assert.Equal("requeue reason", rec.FailureReason);
+        Assert.Equal("RESUBMIT:audit detail", await db.ScalarAsync<string>(
+            "SELECT COALESCE(STRING_AGG(EventType + ':' + Detail, '|'), '') FROM mvr.AuditEvent WHERE JobId = @jobId AND TransferId = @transferId",
+            new { jobId, transferId }));
+    }
+
+    [Theory]
+    [InlineData("UNKNOWN", true)]     // in flight, but the caller's claim is not the row's
+    [InlineData("SUBMITTED", false)]  // no longer UNKNOWN
+    public async Task RequeueWithAudit_by_a_stale_writer_writes_nothing(string fromStatus, bool wrongClaim)
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId, fromStatus);
+        Guid? claim = wrongClaim ? Guid.NewGuid() : null;
+
+        Assert.False(await repo.RequeueWithAuditAsync(jobId, transferId, claim, DateTimeOffset.Now, "stale writer", "stale writer", Ct));
+
+        var rec = await db.GetTransferRecordAsync(transferId);
+        Assert.Equal(fromStatus, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Equal(0, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.AuditEvent WHERE TransferId = @transferId", new { transferId }));
+    }
 }

@@ -907,10 +907,16 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
         return true;
     }
 
+    // The event type stays a literal inside each INSERT so that the audit-event documentation test finds it in the source.
+    private const string InsertTransferFailedSql =
+        "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_FAILED', @detail)";
+    private const string InsertTransferStalledSql =
+        "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_STALLED', @detail)";
+
     /// <summary>
     /// Fails an in-flight transfer and writes its TRANSFER_FAILED audit event in one transaction: the guarded
     /// in-flight -> FAILED mark (as <see cref="MarkTerminalAsync"/> does it) and the audit row. A stop or error part-way
-    /// writes neither, so the transfer stays in flight and the next poll settles it again.
+    /// writes neither, so the transfer stays in flight and the next pass settles it again.
     /// </summary>
     /// <param name="jobId">The transfer's job, stored on the audit event.</param>
     /// <param name="transferId">mvr.Transfer.TransferId.</param>
@@ -920,8 +926,61 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
     /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
     /// <param name="ct">Cancels the database calls.</param>
     /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and both rows were written; false for a stale writer, with nothing written.</returns>
-    public async Task<bool> FailTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, int? seriesCount,
-        string reason, CancellationToken ct)
+    public Task<bool> FailTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, int? seriesCount,
+        string reason, CancellationToken ct) =>
+        FailWithAuditAsync(InsertTransferFailedSql, jobId, transferId, claim, mimStatus, seriesCount, reason, ct);
+
+    /// <summary>
+    /// Fails an in-flight transfer that passed its stall limit and writes its TRANSFER_STALLED audit event in one
+    /// transaction. The same as <see cref="FailTransferWithAuditAsync"/> apart from the event type; no series count is stored.
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="mimStatus">MIM's status text; null keeps the stored value.</param>
+    /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and both rows were written; false for a stale writer, with nothing written.</returns>
+    public Task<bool> FailStalledTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, string reason,
+        CancellationToken ct) =>
+        FailWithAuditAsync(InsertTransferStalledSql, jobId, transferId, claim, mimStatus, null, reason, ct);
+
+    /// <summary>
+    /// UNKNOWN -> PENDING for a later retry, with a RESUBMIT audit event, in one transaction: the guarded requeue (as
+    /// <see cref="RequeueAsync"/> does it) and the audit row. A stop or error part-way writes neither, so the transfer
+    /// stays UNKNOWN and the next reconciliation pass decides again.
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token from <see cref="BeginSubmitAsync"/>; must still match.</param>
+    /// <param name="nextAttemptAt">Earliest time to submit again.</param>
+    /// <param name="reason">Stored in FailureReason.</param>
+    /// <param name="auditDetail">Detail of the RESUBMIT event, truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the row was UNKNOWN with this claim, is PENDING again and the event was written; false for a stale writer, with nothing written. Attempts is not reduced.</returns>
+    public async Task<bool> RequeueWithAuditAsync(long jobId, long transferId, Guid? claim, DateTimeOffset nextAttemptAt, string reason,
+        string auditDetail, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var requeued = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'PENDING', NextAttemptAt = @nextAttemptAt, FailureReason = @reason
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, nextAttemptAt, reason }, ct, tx));
+        if (requeued != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        await cn.ExecuteAsync(Cmd(
+            "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'RESUBMIT', @detail)",
+            new { jobId, transferId, detail = MimAssistantClient.Truncate(auditDetail, 2000) }, ct, tx));
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
+    private async Task<bool> FailWithAuditAsync(string insertAuditSql, long jobId, long transferId, Guid? claim, string? mimStatus,
+        int? seriesCount, string reason, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
@@ -936,9 +995,7 @@ WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (Claim
             await tx.RollbackAsync(ct);
             return false;
         }
-        await cn.ExecuteAsync(Cmd(@"
-INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_FAILED', @detail)",
-            new { jobId, transferId, detail }, ct, tx));
+        await cn.ExecuteAsync(Cmd(insertAuditSql, new { jobId, transferId, detail }, ct, tx));
         await tx.CommitAsync(ct);
         return true;
     }

@@ -157,7 +157,8 @@ public sealed class Orchestrator : BackgroundService
     /// only some, and FAILS when it lists none (see FinishCopyAsync). Some failed in MIM (FAILED, CANT_RETRY,
     /// REJECTED, CANCELLED) and the rest FINISHED: FAILED. Still unfinished after RetrievalStallMinutes or CopyStallMinutes:
     /// FAILED, with a note to verify in MIM. A job history MIM no longer has also FAILS, but only once past the stall limit.
-    /// Otherwise only the checked time is updated.
+    /// Otherwise only the checked time is updated. A FAILED status that carries an audit event (TRANSFER_FAILED,
+    /// TRANSFER_STALLED) is written with that event in one transaction, so a failure part-way leaves the transfer SUBMITTED.
     /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is logged
     /// and the loop moves to the next.
     /// </summary>
@@ -220,9 +221,8 @@ public sealed class Orchestrator : BackgroundService
         {
             var reason = string.Join(" | ", histories.Where(h => MimFailed.Contains(h.Status ?? ""))
                 .Select(h => $"{h.Status}: {h.FailureReason}"));
-            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, string.Join(",", statuses.Distinct()),
+            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()),
                 histories.Sum(h => h.Series?.Count ?? 0), reason, ct);
-            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", reason, ct);
             return;
         }
 
@@ -230,8 +230,7 @@ public sealed class Orchestrator : BackgroundService
         {
             var reason = $"Still {string.Join(",", statuses.Distinct())} after {(int)age.TotalMinutes} min. " +
                          "The MIM job may still be running; verify in MIM before resubmitting.";
-            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, string.Join(",", statuses.Distinct()), null, reason, ct);
-            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_STALLED", reason, ct);
+            await _repo.FailStalledTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()), reason, ct);
         }
         else
         {
@@ -342,7 +341,8 @@ public sealed class Orchestrator : BackgroundService
     /// Transfer". For each transfer: adopt matching MIM job(s) (SUBMITTED, audited RECONCILED); otherwise do nothing until the
     /// transfer is older than ReconcileGraceMinutes; then, if a possible match exists (possible &gt; 0), hold and FAIL only after the
     /// stall limit; if nothing fits, requeue for resubmission while Attempts is below MaxSubmitAttempts, else FAIL.
-    /// If MIM cannot be queried the whole pass is deferred.
+    /// A FAIL or a requeue here is written with its audit event (TRANSFER_FAILED, RESUBMIT) in one transaction, so a failure
+    /// part-way leaves the transfer UNKNOWN. If MIM cannot be queried the whole pass is deferred.
     /// </summary>
     /// <param name="ct">Cancels the database and MIM calls.</param>
     internal async Task ReconcileUnknownAsync(CancellationToken ct)
@@ -394,22 +394,21 @@ public sealed class Orchestrator : BackgroundService
             if (age > stall)
             {
                 var why = $"{possible} unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.";
-                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, why, ct);
-                await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", why, ct);
+                await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, why, ct);
             }
             return;
         }
 
         if (t.Attempts < _opt.MaxSubmitAttempts)
         {
-            await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now, "No MIM job found after an uncertain submission; resubmitting.", ct);
-            await _repo.AuditAsync(t.JobId, t.TransferId, "RESUBMIT", $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct);
+            await _repo.RequeueWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, DateTimeOffset.Now,
+                "No MIM job found after an uncertain submission; resubmitting.",
+                $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct);
         }
         else
         {
             var reason = $"Submission outcome unknown after {t.Attempts} attempts; no matching MIM job found. Check the MIM Assistant service log.";
-            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, reason, ct);
-            await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_FAILED", reason, ct);
+            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, reason, ct);
         }
     }
 

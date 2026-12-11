@@ -159,6 +159,10 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `COPY_SERIES_UNLISTED` | `Orchestrator`, when a copy finishes in MIM but its job history leaves out some requested series | How many series were listed and requested, and the unlisted ones by count and modality (no UIDs). The transfer is `FINISHED`. |
 | `MIM_JOB_ID_CONFLICT` | `Orchestrator`, when MIM returns a job ID another transfer already tracks | The job ID and a note that the transfer was not resubmitted. |
 
+`JOB_ACCEPTED`, `JOB_WARNING`, `CANCEL_REQUESTED`, `RESUBMIT`, `TRANSFER_FAILED`, `TRANSFER_STALLED` and
+`COPY_SERIES_UNLISTED` are written in the same SQL transaction as the change they record, so neither exists without
+the other. The other events are written as a separate statement, after any change they record.
+
 How these events are found: the literals passed to `AuditAsync`, the event type inside each SQL statement that
 inserts into `mvr.AuditEvent` (such as `CANCEL_REQUESTED` and `JOB_ACCEPTED`), and `JOB_` plus a terminal job status
 as the engine builds it. Of the three terminal job statuses, only `COMPLETED` and `COMPLETED_WITH_ISSUES` go through
