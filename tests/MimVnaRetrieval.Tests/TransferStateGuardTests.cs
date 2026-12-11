@@ -131,6 +131,27 @@ public sealed class TransferStateGuardTests(LocalDbFixture db)
         Assert.Equal("request warning", await db.ScalarAsync<string>("SELECT Message FROM mvr.Request WHERE RequestPk = @requestPk", new { requestPk }));
     }
 
+    /// <summary>Issue #16: a request warning for a request row that does not exist is skipped; the rest is written.</summary>
+    [Fact]
+    public async Task FinishWarnedCopy_skips_a_missing_request_and_writes_the_others()
+    {
+        var repo = db.CreateRepository();
+        var jobId = await db.SeedJobAsync();
+        var transferId = await db.SeedTransferAsync(jobId, kind: "COPY");
+        var requestPk = await db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, 'R-1', 2, 'SYNTH0001', '2016-02-01', '2016-01-01', '2016-03-01', 'COPYING')", new { jobId });
+        const long missing = -1; // no such RequestPk; requests are written in RequestPk order, so it comes first
+        var claim = await repo.BeginSubmitAsync(transferId, Ct);
+        Assert.True(await repo.MarkSubmittedAsync(transferId, claim, "mim-" + Guid.NewGuid().ToString("N"), null, Ct));
+
+        Assert.True(await repo.FinishWarnedCopyAsync(jobId, transferId, claim, 1, "copy warning",
+            [(requestPk, "request warning"), (missing, "lost warning")], Ct));
+
+        Assert.Equal(TransferStatus.Finished, (await db.GetTransferRecordAsync(transferId)).Status);
+        Assert.Equal("request warning", await db.ScalarAsync<string>("SELECT Message FROM mvr.Request WHERE RequestPk = @requestPk", new { requestPk }));
+        Assert.Equal(0, await db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.Request WHERE RequestPk = @missing", new { missing }));
+    }
+
     /// <summary>Issue #14: a stale writer of a warned copy writes neither the mark, the audit event nor the request warning.</summary>
     [Theory]
     [InlineData("SUBMITTED", true)]   // in flight, but the caller's claim is not the row's

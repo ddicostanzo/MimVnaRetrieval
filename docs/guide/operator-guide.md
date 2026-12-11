@@ -274,7 +274,7 @@ gives exit code 2.
 | `validate` | `validate <file.mimjob> [--resolve]` checks a file with the same decoder and parser as the service and prints errors, warnings and a summary (requests, patients, VNA retrievals after merging). With `--resolve` it also looks up the source, staging AE, staging list and destination in MIM. Exit 0 when valid, 1 when invalid or no file was given. | Nothing for the file check. `--resolve` needs the token file and MIM. |
 | `protect-token` | Prompts for the MIM Assistant token (hidden input) and stores it DPAPI-encrypted at `MimApi:TokenFile`. Exit 0 when saved; exit 1 if fewer than 20 characters were typed (nothing is saved). | The token folder must exist. No SQL, no MIM. |
 | `locations` | Lists the MIM search sources and send-to destinations of type DCM or RPL (ignoring the location cache), with their unique IDs. Exit 0. | Token file and MIM. No SQL. |
-| `status` | `status [jobId]` shows one job (exit 1 if it does not exist), or with no job ID every job in status `VALIDATED` or `RUNNING`. Each line shows the job ID, name, status, destination and the number of requests per status. A non-numeric argument is ignored. Exit 0. | SQL, with `SELECT` on schema `mvr`. |
+| `status` | `status [jobId]` shows one job (exit 1 if it does not exist), or with no job ID every job in status `VALIDATED` or `RUNNING`. Each line shows the job ID, name, status, destination and the number of requests per status, then `UNLISTED_COPIES=n` when n copies of the job finished with an unlisted-series warning. A non-numeric argument is ignored. Exit 0. | SQL, with `SELECT` on schema `mvr`. |
 | `cancel` | `cancel <jobId>` flags an active job for cancellation and records `DOMAIN\user` of the caller as audit event `CANCEL_REQUESTED`. Exit 0 when flagged; exit 1 if the ID is missing, not a number, or the job is not `VALIDATED` or `RUNNING`. | SQL, with `UPDATE` on `mvr.Job` and `INSERT` on `mvr.AuditEvent`. |
 | `help` | Prints usage and exits 0. | A readable `appsettings.json` with valid `Service` settings. |
 | `--help` | Same as `help`. | Same as `help`. |
@@ -301,7 +301,8 @@ For a wider view use the view `mvr.vJobProgress` (no MRNs) described under [moni
 `cancel <jobId>` only sets a flag. The engine applies it on its next pass, within `Service:EnginePollSeconds`:
 
 - transfers not yet sent to MIM (status `PENDING`) become `CANCELLED`, open requests (`PENDING` or `COPYING`)
-  become `CANCELLED`, and the job becomes `CANCELLED` at once;
+  become `CANCELLED` with a message that starts "Job cancelled." and keeps what the request already said, including
+  any unlisted-series warnings, and the job becomes `CANCELLED` at once;
 - the MIM Assistant API has no cancel endpoint, so transfers **already submitted keep running**: their images still
   arrive in the staging list and, for copies, in the destination. They are still polled and recorded;
 - the result files are written on the next pass and do **not** reflect transfers that finish after the cancel.

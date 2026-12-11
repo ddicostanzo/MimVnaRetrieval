@@ -87,8 +87,8 @@ internal static class RequestMessage
         return Fold(parsed, parsed.Other, limit, limit);
     }
 
-    /// <summary>Composes the message of a request whose copies failed: the lead first, then its other text, then its warnings.</summary>
-    /// <param name="lead">The failure sentence, for example "1 of 3 copy transfers failed: ...".</param>
+    /// <summary>Composes the message of a request that failed or was cancelled: the lead first, then its other text, then its warnings.</summary>
+    /// <param name="lead">The failure or cancel sentence, for example "1 of 3 copy transfers failed: ..." or "Job cancelled.".</param>
     /// <param name="existing">The request's current message; null or empty for none.</param>
     /// <param name="limit">The longest message allowed (<see cref="MaxLength"/>).</param>
     /// <returns>

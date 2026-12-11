@@ -398,7 +398,8 @@ not-sent outcome gives the attempt back.
 the flag:
 
 - all `PENDING` transfers of the job become `CANCELLED` ("Cancelled before submission.");
-- all `PENDING` and `COPYING` requests become `CANCELLED` ("Job cancelled.");
+- all `PENDING` and `COPYING` requests become `CANCELLED` ("Job cancelled.", followed by the request's existing
+  message, including any unlisted-series warnings, composed as for a failed request in pass 7);
 - the job becomes `CANCELLED` immediately and `JOB_CANCELLED` is audited.
 
 After that, no pending transfer of the job is submitted, and the job is no longer in the set the engine closes.

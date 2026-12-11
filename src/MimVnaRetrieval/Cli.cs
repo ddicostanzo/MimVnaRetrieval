@@ -18,7 +18,8 @@ namespace MimVnaRetrieval;
 /// <item><description><c>locations</c>: lists the MIM search sources and send-to destinations of type DCM or RPL, bypassing the location cache.
 /// Needs MIM and the token file; no SQL. Exit 0.</description></item>
 /// <item><description><c>status [jobId]</c>: needs SQL. With a numeric job id shows that job (exit 1 when it does not exist); otherwise lists jobs in
-/// status VALIDATED or RUNNING (a non-numeric argument is ignored). Each line shows the request counts per status. Exit 0.</description></item>
+/// status VALIDATED or RUNNING (a non-numeric argument is ignored). Each line shows the request counts per status, then
+/// <c>UNLISTED_COPIES=n</c> when copies of the job finished with an unlisted-series warning. Exit 0.</description></item>
 /// <item><description><c>cancel &lt;jobId&gt;</c>: needs SQL. Flags an active job for cancellation, recording <c>DOMAIN\user</c> of the caller. Work not yet
 /// sent to MIM stops on the next engine cycle; transfers already in MIM finish. Exit 0 when flagged, 1 when the id is missing, not numeric, or the job is not active.</description></item>
 /// <item><description><c>help</c>, <c>--help</c>, <c>-h</c>: print usage, exit 0. Any other first argument that reaches <see cref="RunAsync"/> also prints usage.</description></item>
@@ -188,12 +189,30 @@ public static class Cli
         }
 
         foreach (var j in jobs)
-        {
-            var counts = await repo.GetRequestStatusCountsAsync(j.JobId, ct);
-            Console.WriteLine($"{j.JobId,6}  {j.JobName,-30} {j.Status,-22} -> {j.DestinationName,-20} " +
-                              string.Join("  ", counts.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}")));
-        }
+            Console.WriteLine(await StatusLineAsync(repo, j, ct));
         return 0;
+    }
+
+    /// <summary>Reads a job's request counts and warned copies and formats its <c>status</c> line (<see cref="StatusLine"/>).</summary>
+    /// <param name="repo">The repository.</param>
+    /// <param name="job">The job.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>The line, without a line break.</returns>
+    internal static async Task<string> StatusLineAsync(Repository repo, JobRecord job, CancellationToken ct) =>
+        StatusLine(job, await repo.GetRequestStatusCountsAsync(job.JobId, ct), await repo.CountWarnedCopiesForJobAsync(job.JobId, ct));
+
+    /// <summary>One line of the <c>status</c> command: job id, name, status and destination, then the request counts per status,
+    /// then <c>UNLISTED_COPIES=n</c> when n is above 0 (as at the end of the job's close-out audit detail).</summary>
+    /// <param name="job">The job.</param>
+    /// <param name="counts">The job's request counts per status.</param>
+    /// <param name="unlistedCopies">The job's warned copies (<see cref="Repository.CountWarnedCopiesForJobAsync"/>).</param>
+    /// <returns>The line, without a line break.</returns>
+    internal static string StatusLine(JobRecord job, IReadOnlyDictionary<string, int> counts, int unlistedCopies)
+    {
+        var parts = counts.OrderBy(k => k.Key).Select(k => $"{k.Key}={k.Value}").ToList();
+        if (unlistedCopies > 0)
+            parts.Add($"UNLISTED_COPIES={unlistedCopies}");
+        return $"{job.JobId,6}  {job.JobName,-30} {job.Status,-22} -> {job.DestinationName,-20} " + string.Join("  ", parts);
     }
 
     private static async Task<int> CancelAsync(string[] args, IServiceProvider sp, CancellationToken ct)

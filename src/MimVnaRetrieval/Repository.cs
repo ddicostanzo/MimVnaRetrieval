@@ -558,11 +558,22 @@ SELECT @n;", new { jobId, requestedBy = MimAssistantClient.Truncate(requestedBy,
     /// <remarks>
     /// One transaction: PENDING transfers become CANCELLED, PENDING and COPYING requests become CANCELLED, and the job becomes
     /// CANCELLED. Transfers already UNKNOWN or SUBMITTED are left as they are. The job update has no status guard.
+    /// A cancelled request's message is "Job cancelled." followed by its existing message, so unlisted-series warnings
+    /// already added by finished copies stay; the two are composed by <see cref="RequestMessage.WithFailureLead"/>.
     /// </remarks>
     public async Task CancelJobWorkAsync(long jobId, CancellationToken ct)
     {
+        const string lead = "Job cancelled."; // also the whole message of a request without one (the UPDATE below)
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var withMessage = await cn.QueryAsync<(long RequestPk, string Message)>(Cmd(@"
+SELECT RequestPk, Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK)
+WHERE JobId = @jobId AND Status IN ('PENDING','COPYING') AND LEN(Message) > 0 ORDER BY RequestPk", new { jobId }, ct, tx));
+        foreach (var (requestPk, message) in withMessage)
+            await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Status = 'CANCELLED', Message = @message, UpdatedAt = SYSDATETIMEOFFSET()
+WHERE RequestPk = @requestPk AND Status IN ('PENDING','COPYING')",
+                new { requestPk, message = RequestMessage.WithFailureLead(lead, message, RequestMessage.MaxLength) }, ct, tx));
         await cn.ExecuteAsync(Cmd(@"
 UPDATE mvr.Transfer SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET(), FailureReason = N'Cancelled before submission.'
 WHERE JobId = @jobId AND Status = 'PENDING';
