@@ -244,7 +244,8 @@ public sealed class Orchestrator : BackgroundService
     /// series the transfer was meant to move. MIM lists only the series that "triggered the job", so a short list does not
     /// prove a series is missing, and the destination cannot be queried through the API. Every requested series listed:
     /// FINISHED. Some listed: FINISHED with a warning (counts and modalities only, never UIDs), a COPY_SERIES_UNLISTED audit
-    /// event, and a warning appended to the message of each request whose own series were unlisted. None listed: FAILED
+    /// event, and a warning appended to the message of each request whose own series were unlisted, all in one transaction
+    /// (a failure part-way leaves the transfer SUBMITTED for the next poll). None listed: FAILED
     /// (audit TRANSFER_FAILED). Stored series short of ExpectedSeriesCount count as unlisted with an unknown modality.
     /// A transfer without stored series falls back to comparing the count with ExpectedSeriesCount.
     /// </summary>
@@ -286,14 +287,9 @@ public sealed class Orchestrator : BackgroundService
         else
         {
             var warning = RequestMessage.UnlistedWarning(found, total, unlistedModalities);
-            // A FINISHED COPY with a FailureReason is a warned copy: CloseJobsAsync counts these (Repository.CountWarnedCopiesForJobAsync)
-            // to close the job COMPLETED_WITH_ISSUES, so this reason is the job-status signal. No other FINISHED call stores a reason.
-            if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, warning, ct))
-                return;
-            await _repo.AuditAsync(t.JobId, t.TransferId, "COPY_SERIES_UNLISTED", warning, ct);
-            _log.LogWarning("Job {JobId}: copy transfer {TransferId} finished; {Warning}", t.JobId, t.TransferId, warning);
 
             // Each request hears only about its own series; series with no stored row go to the request that created the copy.
+            var requestWarnings = new List<(long RequestPk, string Text)>();
             foreach (var r in rows.GroupBy(r => r.RequestPk))
             {
                 var mine = r.GroupBy(x => x.SeriesInstanceUid, StringComparer.Ordinal).Select(g => g.First()).ToList();
@@ -305,8 +301,14 @@ public sealed class Orchestrator : BackgroundService
                     mineTotal += total - expected.Count;
                 }
                 if (missing.Count > 0)
-                    await _repo.AppendRequestMessageAsync(r.Key, RequestMessage.UnlistedWarning(mineTotal - missing.Count, mineTotal, missing), ct);
+                    requestWarnings.Add((r.Key, RequestMessage.UnlistedWarning(mineTotal - missing.Count, mineTotal, missing)));
             }
+
+            // A FINISHED COPY with a FailureReason is a warned copy: CloseJobsAsync counts these (Repository.CountWarnedCopiesForJobAsync)
+            // to close the job COMPLETED_WITH_ISSUES, so this reason is the job-status signal. No other FINISHED call stores a reason.
+            // The mark, the audit event and the request warnings are written in one transaction (issue #14).
+            if (await _repo.FinishWarnedCopyAsync(t.JobId, t.TransferId, t.ClaimToken, found, warning, requestWarnings, ct))
+                _log.LogWarning("Job {JobId}: copy transfer {TransferId} finished; {Warning}", t.JobId, t.TransferId, warning);
         }
     }
 

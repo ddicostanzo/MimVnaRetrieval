@@ -833,26 +833,53 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
     }
 
     /// <summary>
-    /// Adds a copy warning to a request's message through <see cref="RequestMessage.Append"/> (space-separated while it fits,
-    /// one summary once it would pass <see cref="RequestMessage.MaxLength"/>), leaving the status unchanged. It reads the
-    /// message, composes in C# and writes it back in one transaction that holds an update lock on the row. The main guarantee
-    /// that no append is lost is the engine lock: one tick runs at a time and only the engine writes a request's Message. The
-    /// row lock is a second guard, so a concurrent writer cannot slip a change between the read and the write.
+    /// Finishes a COPY whose job history lists only some of its series, in one transaction: the in-flight -> FINISHED mark
+    /// with the warning as FailureReason (the warned-copy signal <see cref="CountWarnedCopiesForJobAsync"/> counts), the
+    /// COPY_SERIES_UNLISTED audit event, and each request's warning. A stop or error part-way writes none of them, so the
+    /// transfer stays SUBMITTED and the next poll settles it again. Each warning goes through <see cref="RequestMessage.Append"/>
+    /// (space-separated while it fits, one summary once it would pass <see cref="RequestMessage.MaxLength"/>), leaving the
+    /// request's status unchanged; the message is read under an update lock, composed in C# and written back. The main
+    /// guarantee that no append is lost is the engine lock: one tick runs at a time and only the engine writes a request's
+    /// Message. The row lock is a second guard. Requests are written in RequestPk order.
     /// </summary>
-    /// <param name="requestPk">The request. Nothing happens if it does not exist.</param>
-    /// <param name="text">The warning sentence to add (from <see cref="RequestMessage.UnlistedWarning"/>).</param>
-    /// <param name="ct">Cancels the database call.</param>
-    public async Task AppendRequestMessageAsync(long requestPk, string text, CancellationToken ct)
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">The COPY transfer.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="seriesCount">Requested series the job history lists, stored as SeriesCount.</param>
+    /// <param name="warning">The transfer's warning (from <see cref="RequestMessage.UnlistedWarning"/>): FailureReason and audit detail, each truncated to 2000 characters.</param>
+    /// <param name="requestWarnings">Per request, the warning sentence to add to its message. A request that does not exist is skipped.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and everything was written; false for a stale writer, with nothing written.</returns>
+    public async Task<bool> FinishWarnedCopyAsync(long jobId, long transferId, Guid? claim, int seriesCount, string warning,
+        IEnumerable<(long RequestPk, string Text)> requestWarnings, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
-        var rows = (await cn.QueryAsync<string?>(Cmd(
-            "SELECT Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK) WHERE RequestPk = @requestPk", new { requestPk }, ct, tx))).ToList();
-        if (rows.Count == 0) return;
-        await cn.ExecuteAsync(Cmd(
-            "UPDATE mvr.Request SET Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
-            new { requestPk, message = RequestMessage.Append(rows[0], text, RequestMessage.MaxLength) }, ct, tx));
+        var reason = MimAssistantClient.Truncate(warning, 2000);
+        var marked = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'FINISHED', MimStatus = 'FINISHED', SeriesCount = @seriesCount,
+    FailureReason = @reason, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, seriesCount, reason }, ct, tx));
+        if (marked != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'COPY_SERIES_UNLISTED', @reason)",
+            new { jobId, transferId, reason }, ct, tx));
+        foreach (var (requestPk, text) in requestWarnings.OrderBy(w => w.RequestPk))
+        {
+            var rows = (await cn.QueryAsync<string?>(Cmd(
+                "SELECT Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK) WHERE RequestPk = @requestPk", new { requestPk }, ct, tx))).ToList();
+            if (rows.Count == 0) continue;
+            await cn.ExecuteAsync(Cmd(
+                "UPDATE mvr.Request SET Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
+                new { requestPk, message = RequestMessage.Append(rows[0], text, RequestMessage.MaxLength) }, ct, tx));
+        }
         await tx.CommitAsync(ct);
+        return true;
     }
 
     // ---- Requests / selection ----------------------------------------------------------------
