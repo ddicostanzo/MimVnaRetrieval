@@ -297,8 +297,9 @@ For `COPYING`, the selected series are copied from the staging list to the desti
 ## Close-out
 
 **Requests (pass 7).** A `COPYING` request whose copy transfers are all terminal becomes `COMPLETED` if every one is
-`FINISHED`, otherwise `FAILED` with "n of m copy transfers failed:" and the reasons. Either way the existing message,
-including any unlisted-series warnings, is kept (after the failure text). If the warnings would push the message past
+`FINISHED`, otherwise `FAILED` with "n of m copy transfers failed:" and the distinct reasons, separated by `|` ("no
+reason recorded" for a copy without one). Either way the existing message, including any unlisted-series warnings, is
+kept (after the failure text). If the warnings would push the message past
 1000 characters they become the one summary sentence (see the unlisted-series row of the polling table); on a `FAILED`
 request the failure text comes first, then any other text, then the warnings or the summary, and if that is still too
 long the failure text and the other text are cut (ending in "…") and the summary is kept whole.

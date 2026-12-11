@@ -681,7 +681,8 @@ public sealed class Orchestrator : BackgroundService
         {
             // The failure leads; the existing message follows and its warnings from finished copies (FinishCopyAsync) stay visible,
             // folded into one summary when everything would pass the Message column's length.
-            var lead = $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ", bad.Select(b => b.FailureReason).Distinct());
+            var lead = $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ",
+                bad.Select(b => string.IsNullOrWhiteSpace(b.FailureReason) ? "no reason recorded" : b.FailureReason).Distinct());
             await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
                 RequestMessage.WithFailureLead(lead, req.Message, RequestMessage.MaxLength), ct);
         }

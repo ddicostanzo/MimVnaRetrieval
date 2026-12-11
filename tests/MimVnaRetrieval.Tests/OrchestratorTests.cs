@@ -340,6 +340,29 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Contains("lists 1 of 2 series", message);
     }
 
+    /// <summary>Issue #17: a failed copy without a FailureReason is named in the lead, not shown as an empty part.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("  ")]
+    public async Task A_failed_copy_without_a_reason_reads_no_reason_recorded(string? reason)
+    {
+        var job = await _db.SeedJobAsync();
+        var request = await CopyingRequestAsync(job, "R-1");
+        foreach (var (suffix, why) in new[] { ("9.1", "HTTP_400"), ("9.2", reason) })
+        {
+            var failed = await _db.SeedTransferAsync(job, TransferStatus.Failed, "COPY");
+            await _db.ExecAsync("UPDATE mvr.Transfer SET FailureReason = @why WHERE TransferId = @failed", new { why, failed });
+            await SeriesForCopyAsync(request, failed, suffix);
+        }
+
+        await Engine().CloseRequestsAsync(CancellationToken.None);
+
+        var (status, message) = await RequestAsync(request);
+        Assert.Equal(RequestStatus.Failed, status);
+        var reasons = message!["2 of 2 copy transfers failed: ".Length..].Split(" | ");
+        Assert.Equal(new[] { "HTTP_400", "no reason recorded" }, reasons.Order());
+    }
+
     [Fact]
     public async Task Stored_series_short_of_the_expected_count_still_warn()
     {
