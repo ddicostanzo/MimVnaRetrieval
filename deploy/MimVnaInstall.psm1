@@ -46,14 +46,15 @@ function Set-MimDataRootPaths {
         [Parameter(Mandatory)] [string] $SettingsPath,
         [Parameter(Mandatory)] [string] $DataRoot
     )
-    $root = $DataRoot.TrimEnd('\')
+    # Plain string joins, not Join-Path: Join-Path fails when the drive does not exist on the machine running this.
+    $root = ($DataRoot -replace '/', '\').TrimEnd('\')
     $targets = [ordered]@{
-        InboxPath      = Join-Path $root 'Inbox'
-        ProcessingPath = Join-Path $root 'Processing'
-        CompletedPath  = Join-Path $root 'Completed'
-        RejectedPath   = Join-Path $root 'Rejected'
-        ArchivePath    = Join-Path $root 'Archive'
-        TokenFile      = Join-Path $root 'Secrets\mim-assistant-token.bin'
+        InboxPath      = $root + '\Inbox'
+        ProcessingPath = $root + '\Processing'
+        CompletedPath  = $root + '\Completed'
+        RejectedPath   = $root + '\Rejected'
+        ArchivePath    = $root + '\Archive'
+        TokenFile      = $root + '\Secrets\mim-assistant-token.bin'
     }
 
     $text = [System.IO.File]::ReadAllText($SettingsPath)
