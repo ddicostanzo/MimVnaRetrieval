@@ -9,8 +9,10 @@ public static class JobStatus
 {
     /// <summary>
     /// Job status text stored in mvr.Job.Status. VALIDATED: accepted by intake, nothing submitted yet. RUNNING: the first transfer
-    /// was claimed (set by SetJobRunningAsync). COMPLETED: every request is terminal with no FAILED or REVIEW_REQUIRED request.
-    /// COMPLETED_WITH_ISSUES: finished with at least one FAILED or REVIEW_REQUIRED request. CANCELLED: cancelled by an operator.
+    /// was claimed (set by SetJobRunningAsync). COMPLETED: every request is terminal with no FAILED or REVIEW_REQUIRED request
+    /// and no warned copy. COMPLETED_WITH_ISSUES: finished with at least one FAILED or REVIEW_REQUIRED request, or at least one
+    /// warned copy (a FINISHED COPY transfer whose FailureReason holds an unlisted-series warning; CountWarnedCopiesForJobAsync).
+    /// CANCELLED: cancelled by an operator.
     /// </summary>
     public const string Validated = "VALIDATED", Running = "RUNNING", Completed = "COMPLETED",
                         CompletedWithIssues = "COMPLETED_WITH_ISSUES", Cancelled = "CANCELLED";
@@ -596,6 +598,21 @@ UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE
 
     // ---- Transfers ---------------------------------------------------------------------------
 
+    /// <summary>
+    /// Counts a job's warned copies: COPY transfers that are FINISHED and carry a FailureReason (the unlisted-series warning
+    /// stored by the orchestrator). A copy shared by several requests is one transfer and counts once.
+    /// </summary>
+    /// <param name="jobId">mvr.Job.JobId.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>The number of warned copy transfers.</returns>
+    public async Task<int> CountWarnedCopiesForJobAsync(long jobId, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd(
+            "SELECT COUNT(1) FROM mvr.Transfer WHERE JobId = @jobId AND Kind = 'COPY' AND Status = 'FINISHED' AND FailureReason IS NOT NULL",
+            new { jobId }, ct));
+    }
+
     /// <summary>Counts transfers of one kind that are in flight (SUBMITTED or UNKNOWN), across all jobs. Used to enforce the global concurrency cap.</summary>
     /// <param name="kind">RETRIEVE or COPY.</param>
     /// <param name="ct">Cancels the database call.</param>
@@ -815,17 +832,27 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
             new { copyTransferId }, ct))).ToList();
     }
 
-    /// <summary>Appends a sentence to a request's message (space-separated), leaving its status unchanged.</summary>
-    /// <param name="requestPk">The request.</param>
-    /// <param name="text">The text to append.</param>
+    /// <summary>
+    /// Adds a copy warning to a request's message through <see cref="RequestMessage.Append"/> (space-separated while it fits,
+    /// one summary once it would pass <see cref="RequestMessage.MaxLength"/>), leaving the status unchanged. It reads the
+    /// message, composes in C# and writes it back in one transaction that holds an update lock on the row. The main guarantee
+    /// that no append is lost is the engine lock: one tick runs at a time and only the engine writes a request's Message. The
+    /// row lock is a second guard, so a concurrent writer cannot slip a change between the read and the write.
+    /// </summary>
+    /// <param name="requestPk">The request. Nothing happens if it does not exist.</param>
+    /// <param name="text">The warning sentence to add (from <see cref="RequestMessage.UnlistedWarning"/>).</param>
     /// <param name="ct">Cancels the database call.</param>
     public async Task AppendRequestMessageAsync(long requestPk, string text, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
-        await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Request SET Message = LEFT(CASE WHEN Message IS NULL OR Message = N'' THEN @text ELSE Message + N' ' + @text END, 1000),
-    UpdatedAt = SYSDATETIMEOFFSET()
-WHERE RequestPk = @requestPk", new { requestPk, text }, ct));
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var rows = (await cn.QueryAsync<string?>(Cmd(
+            "SELECT Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK) WHERE RequestPk = @requestPk", new { requestPk }, ct, tx))).ToList();
+        if (rows.Count == 0) return;
+        await cn.ExecuteAsync(Cmd(
+            "UPDATE mvr.Request SET Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
+            new { requestPk, message = RequestMessage.Append(rows[0], text, RequestMessage.MaxLength) }, ct, tx));
+        await tx.CommitAsync(ct);
     }
 
     // ---- Requests / selection ----------------------------------------------------------------

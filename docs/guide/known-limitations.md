@@ -44,8 +44,12 @@ Values above 5 are not verified. In later runs at 5, a small share of copies fin
 missing from the job history, although every series had reached the destination. MIM's job history lists only the
 series that triggered the job, and the API cannot query the destination, so the service cannot tell a series MIM left
 off the list from one that was not copied. Such a copy now ends `FINISHED` with the warning "MIM job history lists n of
-m series; verify the unlisted series at the destination" and an audit event `COPY_SERIES_UNLISTED`. Check those series
-in the MIM client. Setting the value back to 1 is not needed for this warning alone. A copy whose history lists none of
+m series; verify the unlisted series at the destination" and an audit event `COPY_SERIES_UNLISTED`. The job then
+closes `COMPLETED_WITH_ISSUES`, and its `JOB_COMPLETED_WITH_ISSUES` audit detail ends with `UNLISTED_COPIES=n`. Each
+request keeps the warnings for its own series in its message; once the next warning would push the message past 1000
+characters, the warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: n MR, ...);
+see COPY_SERIES_UNLISTED in the audit trail." (k counts the copies that warned about that request's own series), and
+later warnings update it. Check those series in the MIM client. Setting the value back to 1 is not needed for this warning alone. A copy whose history lists none of
 the requested series still ends `FAILED`.
 
 ### Event rules on the receiver AE {#verify-event-rules}

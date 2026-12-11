@@ -148,8 +148,8 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `JOB_WARNING` | `IntakeWorker`, once per parse warning | The warning text (for example a skipped row, an exclude term with `#`, or a lowered `--max-concurrent`). |
 | `CANCEL_REQUESTED` | `Repository.RequestCancelAsync`, in the same SQL statement that sets the flag | `Requested by DOMAIN\user`: the Windows account that ran `cancel`. Only written if the job was active. |
 | `JOB_CANCELLED` | `Orchestrator`, when it applies a cancellation | That pending work was cancelled and submitted transfers continue to completion. |
-| `JOB_COMPLETED` | `Orchestrator`, when a job closes (`JOB_` plus the job status) | The request counts per status. |
-| `JOB_COMPLETED_WITH_ISSUES` | `Orchestrator`, when a job closes with a `FAILED` or `REVIEW_REQUIRED` request | The request counts per status. |
+| `JOB_COMPLETED` | `Orchestrator`, when a job closes (`JOB_` plus the job status) | The request counts per status. No copy finished with an unlisted-series warning, so there is no `UNLISTED_COPIES` entry. |
+| `JOB_COMPLETED_WITH_ISSUES` | `Orchestrator`, when a job closes with a `FAILED` or `REVIEW_REQUIRED` request, or with at least one copy that finished with an unlisted-series warning | The request counts per status, then `UNLISTED_COPIES=n` (only when n is above 0): the number of copy transfers that finished with the warning. A copy shared by several requests counts once. |
 | `SUBMIT_UNCERTAIN` | `Orchestrator`, after a POST with an unclear outcome | MIM's error code and message, or the client error. |
 | `TRANSFER_REJECTED` | `Orchestrator`, when MIM rejects a POST | The MIM error code and message. The transfer is `FAILED` and never retried. |
 | `RECONCILED` | `Orchestrator`, when an uncertain transfer adopts MIM job(s) | The adopted MIM job IDs. |

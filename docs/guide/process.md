@@ -39,7 +39,7 @@ stateDiagram-v2
     VALIDATED --> RUNNING: first transfer claimed
     VALIDATED --> COMPLETED: closed with no transfer claimed
     RUNNING --> COMPLETED: all requests done, no failures
-    RUNNING --> COMPLETED_WITH_ISSUES: any request FAILED or REVIEW_REQUIRED
+    RUNNING --> COMPLETED_WITH_ISSUES: any request FAILED or REVIEW_REQUIRED, or a copy finished with an unlisted-series warning
     VALIDATED --> CANCELLED: cancel applied
     RUNNING --> CANCELLED: cancel applied
     COMPLETED --> [*]
@@ -228,7 +228,7 @@ one transfer:
 | A job ID MIM no longer has (HTTP 404) | Wait. Once older than the stall limit: `FAILED`, "MIM job history not found." |
 | Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
 | Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
-| Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
+| Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Once the next warning would push a request's message past 1000 characters, all its warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: n MR, ...); see COPY_SERIES_UNLISTED in the audit trail.", where k is the number of copies that warned about this request's own series; later warnings update that sentence. The job closes `COMPLETED_WITH_ISSUES` (see [Close-out](#close-out)). Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
 | Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. |
 | Every job is `FINISHED`, copy with no stored series (`mvr.RequestSeries`) | Compared by count with `ExpectedSeriesCount`: `FAILED` with "MIM finished but matched only n of m series in the staging list." when fewer are listed, otherwise `FINISHED`. |
 | At least one job failed in MIM (`FAILED`, `CANT_RETRY`, `REJECTED` or `CANCELLED`) and none is still active | `FAILED` with MIM's reasons, audit `TRANSFER_FAILED`. |
@@ -298,12 +298,17 @@ For `COPYING`, the selected series are copied from the staging list to the desti
 
 **Requests (pass 7).** A `COPYING` request whose copy transfers are all terminal becomes `COMPLETED` if every one is
 `FINISHED`, otherwise `FAILED` with "n of m copy transfers failed:" and the reasons. Either way the existing message,
-including any unlisted-series warnings, is kept (after the failure text).
+including any unlisted-series warnings, is kept (after the failure text). If the warnings would push the message past
+1000 characters they become the one summary sentence (see the unlisted-series row of the polling table); on a `FAILED`
+request the failure text comes first, then any other text, then the warnings or the summary, and if that is still too
+long the failure text and the other text are cut (ending in "…") and the summary is kept whole.
 
 **Jobs (pass 8).** A `VALIDATED` or `RUNNING` job closes when it has no open request and no `UNKNOWN` or `SUBMITTED`
-transfer. It becomes `COMPLETED_WITH_ISSUES` if any request is `FAILED` or `REVIEW_REQUIRED`, else `COMPLETED`; the
-time is recorded and `JOB_COMPLETED` or `JOB_COMPLETED_WITH_ISSUES` is audited with the request counts. A `NO_MATCH`
-alone does not make a job "with issues".
+transfer. It becomes `COMPLETED_WITH_ISSUES` if any request is `FAILED` or `REVIEW_REQUIRED`, or if at least one copy
+transfer of the job finished with an unlisted-series warning, else `COMPLETED`; the time is recorded and `JOB_COMPLETED`
+or `JOB_COMPLETED_WITH_ISSUES` is audited with the request counts. When copies warned, the detail also ends with
+`UNLISTED_COPIES=n`, the number of such copy transfers (a copy shared by several requests counts once). A request
+whose only issue is such a warning stays `COMPLETED`. A `NO_MATCH` alone does not make a job "with issues".
 
 ## Results
 
@@ -376,7 +381,7 @@ There is no exponential back-off anywhere: every wait is a fixed setting.
 | MIM rejected the request (other errors) | `FAILED`, audited as `TRANSFER_REJECTED`. | Never retried. |
 | Transient error while polling or reconciling | Left for the next tick. | No limit. |
 | MIM job not finished | Polled every `Service:EnginePollSeconds`. | `Service:RetrievalStallMinutes` or `Service:CopyStallMinutes`, then `FAILED` ("verify in MIM"). |
-| Copy finished with some requested series not listed by MIM | `FINISHED` with a warning (`COPY_SERIES_UNLISTED`). | No retry. Verify the unlisted series at the destination. |
+| Copy finished with some requested series not listed by MIM | `FINISHED` with a warning (`COPY_SERIES_UNLISTED`); the job closes `COMPLETED_WITH_ISSUES`. A request's warnings become one summary sentence once they would pass 1000 characters. | No retry. Verify the unlisted series at the destination. |
 | Copy finished with none of the requested series listed by MIM | `FAILED`. | No retry. |
 | Intake problem that may pass (SQL, disk, MIM unreachable) | The file stays in Processing and is retried every `Service:FilePollSeconds`. | No limit. |
 | Result writing failed | Retried every tick. | No limit. |

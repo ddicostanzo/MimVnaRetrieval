@@ -152,7 +152,7 @@ One row per accepted job file.
 | `SelectionRule` | `VARCHAR(32)` | No | `ALL_MATCHES`, `CLOSEST_STUDY` or `REVIEW_IF_MULTIPLE`. |
 | `MaxConcurrent` | `INT` | Yes | `--max-concurrent`, if given. |
 | `RequestCount` | `INT` | No | Number of requests (rows) in the job. |
-| `Status` | `VARCHAR(32)` | No | `VALIDATED`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_ISSUES` or `CANCELLED` (check constraint `CK_Job_Status`, added by 002). |
+| `Status` | `VARCHAR(32)` | No | `VALIDATED`, `RUNNING`, `COMPLETED`, `COMPLETED_WITH_ISSUES` (a `FAILED` or `REVIEW_REQUIRED` request, or a copy that finished with an unlisted-series warning) or `CANCELLED` (check constraint `CK_Job_Status`, added by 002). |
 | `CancelRequested` | `BIT` | No | Default 0. Set by `cancel`; applied by the engine. |
 | `ResultsWritten` | `BIT` | No | Default 0. Set when the result files are written and the original is archived. |
 | `CreatedAt` | `DATETIMEOFFSET` | No | Default `SYSDATETIMEOFFSET()`. |

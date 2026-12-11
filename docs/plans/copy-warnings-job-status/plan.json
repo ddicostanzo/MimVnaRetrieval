@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "metadata": {
+    "created": "2026-12-11",
+    "title": "Copy warnings: job ends COMPLETED_WITH_ISSUES (#10); request warnings summarised at the message limit (#11)",
+    "spec": "docs/specs/2026-12-11-copy-warnings-job-status.md",
+    "profile": "project-profile.yml",
+    "branch": "feat/copy-warnings",
+    "target": "main",
+    "merge": "stop at open PR; owner review and explicit 'merge' required (src/ job-status logic); no auto-merge",
+    "verify": [
+      "dotnet build MimVnaRetrieval.sln",
+      "dotnet test MimVnaRetrieval.sln",
+      "powershell.exe -NoProfile -Command \"Invoke-Pester -Path tests/deploy\""
+    ],
+    "vault": "no relevant notes"
+  },
+  "tasks": [
+    {
+      "id": "task-01",
+      "title": "Pure request-message composer and cleaned unlisted-series warning",
+      "depends_on": [],
+      "files": [
+        "src/MimVnaRetrieval/RequestMessage.cs",
+        "tests/MimVnaRetrieval.Tests/RequestMessageTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/RequestMessage.cs": "create",
+        "tests/MimVnaRetrieval.Tests/RequestMessageTests.cs": "create"
+      },
+      "test_approach": "xUnit unit tests with no database, each run red first (the type does not exist yet, then on behaviour). Synthetic modalities only, no UIDs.",
+      "criteria": [
+        "A static class owns the unlisted-series warning text (format unchanged from #12: 'MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: k MOD, ...).'), with modality labels reduced to [A-Za-z0-9 _-], trimmed, empty -> 'unknown modality', grouped ignoring case and sorted ordinal",
+        "Append(existing, warning, 1000) returns existing + ' ' + warning (the warning alone when existing is null or empty) only when existing holds no summary sentence and the result fits in 1000; when existing already holds a summary the warning is always folded into it, even if appending in full would fit",
+        "When appending would pass 1000, every warning sentence (anchored full-sentence regex) and any earlier summary are replaced by one summary '<k> copies list fewer series than requested (unlisted: <totals>); see COPY_SERIES_UNLISTED in the audit trail.' after the other text; k and the modality totals equal the sum over all warnings folded in; result <= 1000 with no partial sentence",
+        "Appending a warning to a message that already holds a summary updates k and the totals; exactly one summary sentence remains",
+        "A trailing fragment that is a prefix of the warning sentence ('MIM job history lists ...' cut short) is dropped and adds nothing to k or the totals",
+        "Other text near 1000 characters: the summary appears whole and the other text is cut to the space left, ending in '…'",
+        "When cutting is needed, Append cuts the other text, and WithFailureLead cuts (lead + ' ' + other text) as one string, at the end, to (1000 - summary.Length - 2) characters followed by '…' (one character, counted in the 1000); the result is '<cut>… <summary>'. Unit test: a 1200-character lead gives exactly '<lead[..n]>… <summary>'",
+        "Unit test: warnings built from modality labels 'C,T', 'M)R' and 'P.T' parse back, and the summary totals equal the sum of the cleaned labels' counts",
+        "Summary totals group labels ignoring case; the label shown is the first seen in message order; groups are sorted ordinal by that label",
+        "WithFailureLead(lead, existing, 1000) puts the lead first, then the other text, then the warnings in full or summarised; result <= 1000 even when the lead alone is longer than 1000 (lead and other text cut, ending in '…', the summary kept whole)",
+        "XML doc comments on every public/internal member (repo convention, XmlDocs tests stay green)"
+      ]
+    },
+    {
+      "id": "task-02",
+      "title": "Use the composer when appending copy warnings and when a request fails",
+      "depends_on": [
+        "task-01",
+        "task-03"
+      ],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "src/MimVnaRetrieval/Repository.cs",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "src/MimVnaRetrieval/Repository.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify"
+      },
+      "test_approach": "OrchestratorTests against LocalDB with FakeMim (existing pattern), red first on behaviour: many copy chunks for one request each finishing with unlisted series; a request with a failed copy and many warnings. Existing #12 tests stay green. Add a helper that attaches N more SUBMITTED COPY transfers (Kind = 'COPY', ExpectedSeriesCount, RequestSeries rows via SeriesForCopyAsync) to an existing request; use at least 10 copies with one series unlisted each so the warnings pass 1000.",
+      "criteria": [
+        "Orchestrator.UnlistedWarning is replaced by the task-01 warning builder (one source of the text)",
+        "AppendRequestMessageAsync reads Message, composes with the task-01 Append, and writes it back in one transaction holding UPDLOCK on the row; the XML comment names the engine lock as the main guarantee",
+        "LocalDB test: a request whose copies' warnings pass 1000 characters ends COMPLETED with a message <= 1000 that holds one summary whose k equals the number of warned copies for that request",
+        "CloseRequestAsync's failure path builds the message with WithFailureLead; LocalDB test: a FAILED request with a failed copy and many warned copies has a message starting with the failure lead, ending with the summary, <= 1000 characters",
+        "The existing COPY_SERIES_UNLISTED tests (few warnings, shared copy) pass unchanged"
+      ]
+    },
+    {
+      "id": "task-03",
+      "title": "Close a job with warned copies as COMPLETED_WITH_ISSUES and report UNLISTED_COPIES",
+      "depends_on": [],
+      "files": [
+        "src/MimVnaRetrieval/Orchestrator.cs",
+        "src/MimVnaRetrieval/Repository.cs",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs"
+      ],
+      "file_ops": {
+        "src/MimVnaRetrieval/Orchestrator.cs": "modify",
+        "src/MimVnaRetrieval/Repository.cs": "modify",
+        "tests/MimVnaRetrieval.Tests/OrchestratorTests.cs": "modify"
+      },
+      "test_approach": "OrchestratorTests against LocalDB, red first on behaviour; CloseJobsAsync made internal so tests call it directly (result writing may run; tests assert job status and the JOB_* audit detail). The RETRIEVE-with-reason case is coverage-only and is shown red by a temporary mutation dropping the Kind filter.",
+      "criteria": [
+        "A repository method counts the job's transfers with Kind = 'COPY' AND Status = 'FINISHED' AND FailureReason IS NOT NULL",
+        "CloseJobsAsync is internal; issues = any FAILED or REVIEW_REQUIRED request OR warned-copy count > 0",
+        "All requests COMPLETED and one warned COPY -> job COMPLETED_WITH_ISSUES and the JOB_COMPLETED_WITH_ISSUES detail is exactly 'COMPLETED=1, UNLISTED_COPIES=1'",
+        "One warned COPY shared by two requests -> 'UNLISTED_COPIES=1'",
+        "A warned COPY plus a FAILED request -> detail contains 'FAILED=1' and ends with ', UNLISTED_COPIES=1'",
+        "A FINISHED RETRIEVE transfer with a non-null FailureReason does not change the job status (shown red by mutation)",
+        "A job with no warned copies closes COMPLETED with the detail unchanged (no UNLISTED_COPIES key)",
+        "The JobStatus XML comment in Repository.cs defines COMPLETED_WITH_ISSUES to include warned copies; a comment at the FINISHED-with-warning MarkTerminalAsync call in FinishCopyAsync says the reason is the job-status signal"
+      ]
+    },
+    {
+      "id": "task-04",
+      "title": "Docs: warned copies give COMPLETED_WITH_ISSUES; request-warning summary",
+      "depends_on": [
+        "task-02",
+        "task-03"
+      ],
+      "files": [
+        "docs/guide/results.md",
+        "docs/guide/how-it-works.md",
+        "docs/guide/faq.md",
+        "docs/guide/process.md",
+        "docs/guide/security.md",
+        "docs/guide/known-limitations.md",
+        "docs/guide/architecture.md",
+        "docs/guide/operator-guide.md",
+        "docs/triage/copy-count-false-failure.md"
+      ],
+      "file_ops": {
+        "docs/guide/results.md": "modify",
+        "docs/guide/how-it-works.md": "modify",
+        "docs/guide/faq.md": "modify",
+        "docs/guide/process.md": "modify",
+        "docs/guide/security.md": "modify",
+        "docs/guide/known-limitations.md": "modify",
+        "docs/guide/architecture.md": "modify",
+        "docs/guide/operator-guide.md": "modify",
+        "docs/triage/copy-count-false-failure.md": "modify"
+      },
+      "test_approach": "Docs-only; DocsCoverageTests and DocsBuilder.Tests stay green (no new audit event type, no new docs file). A grep for COMPLETED_WITH_ISSUES across docs/guide shows no place still saying only FAILED or REVIEW_REQUIRED.",
+      "criteria": [
+        "Every place that defines COMPLETED_WITH_ISSUES (results.md, how-it-works.md, faq.md, process.md state diagram and close-out, security.md JOB_* rows, architecture.md Job.Status row) includes copies that finished with unlisted-series warnings",
+        "security.md JOB_COMPLETED / JOB_COMPLETED_WITH_ISSUES rows describe UNLISTED_COPIES=n (copy transfers, a shared copy counts once)",
+        "process.md (tables near the unlisted-series rows), known-limitations.md and the operator-guide message triage table describe the summary sentence and when it replaces the per-copy warnings",
+        "triage/copy-count-false-failure.md's deferred job-status/message-limit note is closed with a pointer to this change",
+        "No internal hostnames, destination names, MRNs, UIDs or MIM job IDs in any edited doc"
+      ]
+    }
+  ],
+  "groups": [
+    [
+      "task-01",
+      "task-03"
+    ],
+    [
+      "task-02"
+    ],
+    [
+      "task-04"
+    ]
+  ]
+}
