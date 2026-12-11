@@ -567,4 +567,25 @@ public sealed class RequestMessageTests
         Assert.Equal(1, SummaryCount(result));
         Assert.Equal((45L, 45L), SummaryNumbers(result));
     }
+
+    [Fact]
+    public void Lead_shorter_than_200_characters_stays_whole_next_to_a_summary_that_would_fill_the_limit()
+    {
+        var mods = Enumerable.Range(0, 45).Select(i => $"LONGMODALITY{i:D4}").ToArray();
+        var existing = AppendAll(null, mods.Select(m => W(0, 1, m)));
+
+        // Every length up to 200, so some lead lands exactly where the summary would leave it one character short.
+        for (var n = 30; n <= 200; n++)
+        {
+            var lead = "1 of 2 copy transfers failed: " + new string('r', n - 30);
+
+            var result = RequestMessage.WithFailureLead(lead, existing, Limit);
+
+            Assert.True(result.StartsWith(lead + " ", StringComparison.Ordinal) && !result.Contains(Ellipsis),
+                $"lead {n}: {result}");
+            Assert.True(result.Length <= Limit, $"lead {n}: {result.Length}");
+            Assert.Equal(1, SummaryCount(result));
+            Assert.Equal((45L, 45L), SummaryNumbers(result));
+        }
+    }
 }
