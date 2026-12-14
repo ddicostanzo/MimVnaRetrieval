@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -17,7 +19,12 @@ public sealed class OrchestratorTests : IAsyncLifetime
     private readonly LocalDbFixture _db = new();
     private readonly string _root = Directory.CreateTempSubdirectory("mvr-test-").FullName;
     private readonly FakeMim _mim = new();
+    /// <summary>The log of every engine the test builds. A refused update writes nothing to the database, so its log line is the only record.</summary>
+    private readonly CapturingLogger<Orchestrator> _log = new();
     private string _tokenFile = "";
+
+    /// <summary>The engine's warnings so far, in order.</summary>
+    private string[] Warnings => _log.At(LogLevel.Warning);
 
     public async Task InitializeAsync()
     {
@@ -32,7 +39,8 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Directory.Delete(_root, recursive: true);
     }
 
-    private Orchestrator Engine(ServiceOptions? opt = null)
+    /// <summary>Builds an engine over the test database and the fake MIM. <paramref name="repo"/> replaces the default repository, for a test that must tell the engine's SQL connections from its own.</summary>
+    private Orchestrator Engine(ServiceOptions? opt = null, Repository? repo = null)
     {
         opt ??= new ServiceOptions();
         foreach (var (name, set) in new (string, Action<string>)[]
@@ -46,14 +54,14 @@ public sealed class OrchestratorTests : IAsyncLifetime
             set(p);
         }
         var apiOpt = Options.Create(new MimApiOptions { TokenFile = _tokenFile, BaseUrl = "https://mim.test/api/" });
-        var repo = _db.CreateRepository();
+        repo ??= _db.CreateRepository();
         var client = new MimAssistantClient(_mim, new TokenProvider(apiOpt), apiOpt, NullLogger<MimAssistantClient>.Instance);
         var guard = new SingleInstanceGuard(
             new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:MimVna"] = _db.ConnectionString }).Build(),
             NullLogger<SingleInstanceGuard>.Instance);
         return new Orchestrator(Options.Create(opt), repo,
-            client, new ResultWriter(Options.Create(opt), repo, NullLogger<ResultWriter>.Instance), guard, NullLogger<Orchestrator>.Instance);
+            client, new ResultWriter(Options.Create(opt), repo, NullLogger<ResultWriter>.Instance), guard, _log);
     }
 
     private async Task<long> SubmittedTransferAsync(long jobId, string mimJobId)
@@ -641,6 +649,36 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal("", await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
     }
 
+    [Fact]
+    public async Task A_job_id_conflict_whose_mark_is_refused_is_logged_as_a_warning_and_writes_nothing()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedTransferAsync(job, "J-DUP");
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"J-DUP\"]}");
+        // The claim must still hold when the SUBMITTED mark hits the unique index, and be gone when the FAILED mark is
+        // written. No MIM call sits between the two, so the row passes to another claim at the moment the engine's own
+        // connection (told apart by its application name) is about to send the FAILED mark.
+        var tag = "ConflictTest-" + Guid.NewGuid().ToString("N");
+        var engineRepo = new Repository(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:MimVna"] = new SqlConnectionStringBuilder(_db.ConnectionString) { ApplicationName = tag }.ConnectionString
+        }).Build());
+        using var hook = SqlCommandHook.OnBefore(tag, sql => sql.Contains("'MIM_JOB_ID_CONFLICT'"), () => TakeClaim(t));
+
+        await Engine(repo: engineRepo).SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        Assert.True(hook.Fired, "the diagnostic hook never fired; the claim was not taken between the two marks");
+        var rec = await _db.GetTransferRecordAsync(t);
+        var audit = await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT");
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+            () => Assert.Null(rec.FailureReason),
+            () => Assert.Equal("", audit),
+            () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; the conflict on MIM job J-DUP was not recorded on it." }, Warnings),
+            () => Assert.Empty(_log.At(LogLevel.Error)));   // the error line says the transfer was failed, which did not happen
+    }
+
     // RECONCILED: the adoption and its audit event are written together.
 
     [Fact]
@@ -689,6 +727,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(TransferStatus.Unknown, rec.Status);
         Assert.Null(rec.MimJobId);
         Assert.Equal("", await AuditDetailsAsync(t, "RECONCILED"));
+        Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; MIM job J-A was not recorded on it." }, Warnings);
     }
 
     // JOB_CANCELLED: the cancellation and its audit event are written together, one job at a time.
@@ -821,11 +860,13 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(JobStatus.Completed, (await _db.GetJobAsync(first)).Status);
         var rec = await _db.GetJobAsync(second);
         var audit = await JobAuditAsync(second);
+        var warnings = Warnings;
         Assert.Multiple(
             () => Assert.True(rec.CancelRequested),
             () => Assert.Equal(JobStatus.Validated, rec.Status),
             () => Assert.Null(rec.CompletedAt),
-            () => Assert.Equal("", audit));
+            () => Assert.Equal("", audit),
+            () => Assert.Equal(new[] { $"Job {second} was no longer active, or got a cancel request, while it was being closed; it was not closed as {JobStatus.Completed}." }, warnings));
 
         await engine.ApplyCancellationsAsync(CancellationToken.None);
 
@@ -858,7 +899,12 @@ public sealed class OrchestratorTests : IAsyncLifetime
             () => Assert.Equal(JobStatus.Completed, rec.Status),
             () => Assert.Equal(closedAt, rec.CompletedAt),
             () => Assert.Equal(TransferStatus.Pending, transferStatus),
-            () => Assert.Equal("", audit));
+            () => Assert.Equal("", audit),
+            () => Assert.Equal(new[]
+            {
+                $"Job {first} cancelled.",
+                $"Job {second} was no longer active when its cancellation was applied; nothing was changed."
+            }, Warnings));
     }
 
     [Fact]

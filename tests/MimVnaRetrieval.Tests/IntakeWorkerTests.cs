@@ -1,8 +1,11 @@
 using System.Net;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -20,6 +23,10 @@ internal sealed class IntakeHarness : IAsyncDisposable
     public string Root { get; } = Directory.CreateTempSubdirectory("mvr-test-").FullName;
     public ServiceOptions Opt { get; }
     public FakeMim Mim { get; } = new();
+    /// <summary>The log of every worker the harness builds.</summary>
+    public CapturingLogger<IntakeWorker> Log { get; } = new();
+    /// <summary>The log of the engine-lock guard of every worker the harness builds.</summary>
+    public CapturingLogger<SingleInstanceGuard> GuardLog { get; } = new();
     /// <summary>Number of GET requests the fake MIM has answered through <see cref="MimAnswers"/>.</summary>
     public int MimCalls;
 
@@ -61,15 +68,27 @@ internal sealed class IntakeHarness : IAsyncDisposable
     /// <summary>Builds a worker over the folders and the fake MIM. Its engine lock is released when the harness is disposed.</summary>
     public IntakeWorker Worker(string connectionString)
     {
-        var config = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:MimVna"] = connectionString }).Build();
+        var config = Config(connectionString);
         var apiOpt = Options.Create(new MimApiOptions { TokenFile = TokenFile, BaseUrl = "https://mim.test/api/" });
         var client = new MimAssistantClient(Mim, new TokenProvider(apiOpt), apiOpt, NullLogger<MimAssistantClient>.Instance);
-        var guard = new SingleInstanceGuard(config, NullLogger<SingleInstanceGuard>.Instance);
+        var guard = new SingleInstanceGuard(config, GuardLog);
         _guards.Add(guard);
-        return new IntakeWorker(Options.Create(Opt), new Repository(config), new LocationResolver(client, apiOpt), guard,
-            NullLogger<IntakeWorker>.Instance);
+        return new IntakeWorker(Options.Create(Opt), new Repository(config), new LocationResolver(client, apiOpt), guard, Log);
     }
+
+    /// <summary>
+    /// Builds an engine-lock guard that belongs to no worker, so a test can hold the lock as another instance would. It
+    /// takes no lock until the test asks it to, and whatever it holds is released when the harness is disposed.
+    /// </summary>
+    public SingleInstanceGuard OtherInstance(string connectionString)
+    {
+        var guard = new SingleInstanceGuard(Config(connectionString), NullLogger<SingleInstanceGuard>.Instance);
+        _guards.Add(guard);
+        return guard;
+    }
+
+    private static IConfiguration Config(string connectionString) => new ConfigurationBuilder()
+        .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:MimVna"] = connectionString }).Build();
 
     public string[] Names(string folder) => Directory.GetFiles(folder).Select(f => Path.GetFileName(f)!).Order().ToArray();
 
@@ -206,6 +225,38 @@ public sealed class IntakeInboxScanTests : IAsyncLifetime
         Assert.Empty(Processing);
 
         Scan(20);
+        Assert.Empty(Inbox);
+        Assert.Single(Processing);
+    }
+
+    [Fact]
+    public void A_file_the_worker_has_no_permission_to_move_stays_in_the_inbox_with_a_warning_and_is_moved_once_it_may()
+    {
+        Drop();
+        Scan(0);
+        // The account may not create files in Processing, so the move is refused with "access denied", not as a locked file.
+        var processing = new DirectoryInfo(_h.Opt.ProcessingPath);
+        var acl = processing.GetAccessControl();
+        var deny = new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.CreateFiles, AccessControlType.Deny);
+        acl.AddAccessRule(deny);
+        processing.SetAccessControl(acl);
+        try
+        {
+            var error = Record.Exception(() => Scan(10));
+
+            Assert.Null(error);   // the scan carries on to the files after this one
+            Assert.Equal(new[] { "request.mimjob" }, Inbox);
+            Assert.Empty(Processing);
+            Assert.Equal(new[] { "No permission to move request.mimjob; check the service account's access to Inbox." },
+                _h.Log.At(LogLevel.Warning));
+        }
+        finally
+        {
+            acl.RemoveAccessRule(deny);
+            processing.SetAccessControl(acl);   // also so the harness can delete the root
+        }
+
+        Scan(11);   // no new wait: the file never changed
         Assert.Empty(Inbox);
         Assert.Single(Processing);
     }
@@ -460,5 +511,65 @@ public sealed class IntakeIngestTests : IAsyncLifetime
         Assert.Matches(@"^\d{8}-\d{6}_request\.mimjob$", taken);
         Assert.Equal(Path.Combine(_h.Opt.ProcessingPath, taken), stored);
         Assert.Empty(_h.Names(_h.Opt.InboxPath));
+    }
+
+    [Fact]
+    public async Task An_unexpected_error_rejects_the_file_with_a_generic_message_and_the_details_go_to_the_log_only()
+    {
+        var path = InProcessing("request.mimjob", JobText());
+        // Not one of the failures intake treats as "MIM cannot be reached" or as transient.
+        _h.Mim.Get["search-sources"] = () => throw new InvalidOperationException("synthetic detail, not for submitters");
+
+        await _worker.IngestProcessingAsync(Ct);
+
+        AssertRejected(path);
+        var report = Report(path);
+        var errors = _h.Log.Entries.Where(e => e.Level == LogLevel.Error).ToArray();
+        Assert.Multiple(
+            () => Assert.Contains("Internal error while processing this file (InvalidOperationException). " +
+                                  "Contact the service administrator; details are in the service event log.", report),
+            () => Assert.DoesNotContain("synthetic detail", report),   // the report is readable by every submitter
+            () => Assert.Equal(new[] { $"Ingesting {Path.GetFileName(path)} failed; rejecting it." }, errors.Select(e => e.Message)),
+            () => Assert.Equal(new[] { "synthetic detail, not for submitters" }, errors.Select(e => e.Exception?.Message)));
+    }
+
+    [Fact]
+    public async Task A_worker_without_the_engine_lock_stays_idle_and_takes_over_once_the_lock_is_released()
+    {
+        const string refused = "Another MimVnaRetrieval instance holds the engine lock for this database; this instance will stay idle.";
+        _h.Opt.FilePollSeconds = 1;
+        _h.Opt.FileStableSeconds = 0;
+        var other = _h.OtherInstance(_db.ConnectionString);
+        Assert.True(await other.EnsureHeldAsync(Ct));
+        File.WriteAllText(Path.Combine(_h.Opt.InboxPath, "request.mimjob"), JobText(), new UTF8Encoding(false));
+
+        await _worker.StartAsync(Ct);
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (!_h.GuardLog.At(LogLevel.Error).Contains(refused) && DateTime.UtcNow < deadline) await Task.Delay(100);
+            // The worker has been refused the lock. Four more poll periods: a worker that carried on regardless would
+            // need two scans to move the file, so a shorter wait could not show it.
+            await Task.Delay(TimeSpan.FromSeconds(4));
+
+            Assert.Equal(new[] { refused }, _h.GuardLog.At(LogLevel.Error));   // refused every cycle, logged once
+            Assert.Equal(new[] { "request.mimjob" }, _h.Names(_h.Opt.InboxPath));
+            Assert.Empty(_h.Names(_h.Opt.ProcessingPath));
+            Assert.Equal(0, await JobCountAsync());
+
+            await other.DisposeAsync();   // the other instance stops
+            deadline = DateTime.UtcNow.AddSeconds(30);
+            while (await JobCountAsync() == 0 && DateTime.UtcNow < deadline) await Task.Delay(200);
+        }
+        finally
+        {
+            await _worker.StopAsync(Ct);
+        }
+
+        var jobs = await JobCountAsync();
+        Assert.Multiple(
+            () => Assert.Equal(1, jobs),
+            () => Assert.Empty(_h.Names(_h.Opt.InboxPath)),
+            () => Assert.Contains("Single-instance lock acquired; resuming work.", _h.GuardLog.At(LogLevel.Warning)));
     }
 }

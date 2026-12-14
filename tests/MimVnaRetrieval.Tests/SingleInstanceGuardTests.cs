@@ -60,23 +60,30 @@ public sealed class SingleInstanceGuardTests(LocalDbFixture db)
     }
 }
 
-/// <summary>Runs a callback when SqlClient is about to execute a matching command on a connection with the given ApplicationName.</summary>
+/// <summary>
+/// Runs a callback, once, when SqlClient is about to execute the first matching command on a connection with the given
+/// ApplicationName. The callback runs on the thread that sends the command, before it is sent.
+/// </summary>
 internal sealed class SqlCommandHook : IObserver<DiagnosticListener>, IObserver<KeyValuePair<string, object?>>, IDisposable
 {
     private readonly string _appName;
-    private readonly string _commandText;
+    private readonly Func<string, bool> _matches;
     private readonly Action _action;
     private readonly IDisposable _allListeners;
     private readonly List<IDisposable> _subscriptions = new();
     public bool Fired { get; private set; }
 
-    private SqlCommandHook(string appName, string commandText, Action action)
+    private SqlCommandHook(string appName, Func<string, bool> matches, Action action)
     {
-        (_appName, _commandText, _action) = (appName, commandText, action);
+        (_appName, _matches, _action) = (appName, matches, action);
         _allListeners = DiagnosticListener.AllListeners.Subscribe(this);
     }
 
-    public static SqlCommandHook OnBefore(string appName, string commandText, Action action) => new(appName, commandText, action);
+    /// <summary>Hooks the command whose text is exactly <paramref name="commandText"/>.</summary>
+    public static SqlCommandHook OnBefore(string appName, string commandText, Action action) => new(appName, text => text == commandText, action);
+
+    /// <summary>Hooks the first command whose text <paramref name="matches"/> accepts.</summary>
+    public static SqlCommandHook OnBefore(string appName, Func<string, bool> matches, Action action) => new(appName, matches, action);
 
     public void OnNext(DiagnosticListener listener)
     {
@@ -88,7 +95,7 @@ internal sealed class SqlCommandHook : IObserver<DiagnosticListener>, IObserver<
     {
         if (Fired || !evt.Key.EndsWith("WriteCommandBefore", StringComparison.Ordinal) || evt.Value is null) return;
         if (evt.Value.GetType().GetProperty("Command")?.GetValue(evt.Value) is not SqlCommand cmd) return;
-        if (cmd.CommandText != _commandText) return;
+        if (!_matches(cmd.CommandText)) return;
         if (new SqlConnectionStringBuilder(cmd.Connection.ConnectionString).ApplicationName != _appName) return;
         Fired = true;
         _action();
