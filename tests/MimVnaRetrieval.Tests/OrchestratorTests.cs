@@ -556,7 +556,241 @@ public sealed class OrchestratorTests : IAsyncLifetime
 
         await Engine().PollSubmittedAsync(CancellationToken.None);
 
-        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferRecordAsync(t)).Status);
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("MIM finished but matched only 1 of 2 series in the staging list.", rec.FailureReason);
+    }
+
+    [Fact]
+    public async Task A_copy_without_stored_series_that_lists_the_expected_count_finishes_cleanly()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-C");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET Kind = 'COPY', ExpectedSeriesCount = 2 WHERE TransferId = @t", new { t });
+        _mim.Get["job-history/J-C"] = () => (HttpStatusCode.OK, CopyHistory("J-C", "9.1", "9.2"));
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Finished, rec.Status);
+        Assert.True(string.IsNullOrEmpty(rec.FailureReason), rec.FailureReason);
+    }
+
+    // Issue #5: selection queues each series of a job once -------------------------------------
+
+    private static readonly DateTime Ref = new(2016, 2, 1);
+
+    /// <summary>Seeds a job that selects every matching study, with a staging list and a destination to copy between.</summary>
+    private async Task<long> SelectingJobAsync()
+    {
+        var job = await _db.SeedJobAsync();
+        await _db.ExecAsync(@"UPDATE mvr.Job SET SelectionRule = 'ALL_MATCHES',
+            StagingListJson = N'{""type"":""RPL"",""patientListName"":""LIST""}', DestinationJson = N'{""type"":""RPL"",""patientListName"":""DST""}'
+            WHERE JobId = @job", new { job });
+        return job;
+    }
+
+    /// <summary>Seeds a PENDING request (synthetic MRN) whose window is the reference date plus or minus two days.</summary>
+    private async Task<long> PendingRequestAsync(long jobId, string requestId, int line, DateTime reference) =>
+        await _db.ScalarAsync<long>(@"INSERT INTO mvr.Request (JobId, RequestId, LineNumber, Mrn, ReferenceDate, WindowStart, WindowEnd, Status)
+            OUTPUT INSERTED.RequestPk VALUES (@jobId, @requestId, @line, 'SYNTH0001', @reference, @start, @end, 'PENDING')",
+            new { jobId, requestId, line, reference, start = reference.AddDays(-2), end = reference.AddDays(2) });
+
+    /// <summary>Seeds a RETRIEVE transfer in the given status that serves the given requests.</summary>
+    private async Task<long> RetrievalAsync(long jobId, string status, params long[] requests)
+    {
+        var t = await _db.SeedTransferAsync(jobId, status);
+        foreach (var request in requests)
+            await _db.ExecAsync("INSERT INTO mvr.RequestRetrieval (RequestPk, TransferId) VALUES (@request, @t)", new { request, t });
+        return t;
+    }
+
+    /// <summary>Stores a retrieved MR series of the synthetic patient (by suffix). Series with the same study date form one study.</summary>
+    private Task RetrievedAsync(long retrieval, string suffix, DateTime studyDate, string patientId = "SYNTH0001") => _db.ExecAsync(
+        @"INSERT INTO mvr.RetrievedSeries (TransferId, SeriesInstanceUid, StudyInstanceUid, StudyDate, Modality, PatientId)
+          VALUES (@retrieval, @uid, @study, @studyDate, 'MR', @patientId)",
+        new { retrieval, uid = Uid(suffix), study = Uid("7." + studyDate.ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)), studyDate, patientId });
+
+    /// <summary>The job's COPY transfers, oldest first.</summary>
+    private Task<List<(long TransferId, long? RequestPk, string Status, int? Expected, string Payload)>> CopiesAsync(long jobId) =>
+        _db.RowsAsync<(long, long?, string, int?, string)>(
+            "SELECT TransferId, RequestPk, Status, ExpectedSeriesCount, PayloadJson FROM mvr.Transfer WHERE JobId = @jobId AND Kind = 'COPY' ORDER BY TransferId",
+            new { jobId });
+
+    /// <summary>The series a request selected and the COPY transfer each points at, as "suffix>transferId" in UID order.</summary>
+    private async Task<string[]> SelectedSeriesAsync(long request) =>
+        (await _db.RowsAsync<(string Uid, long? Copy)>(
+            "SELECT SeriesInstanceUid, CopyTransferId FROM mvr.RequestSeries WHERE RequestPk = @request AND Selected = 1 ORDER BY SeriesInstanceUid",
+            new { request }))
+        .Select(r => $"{r.Uid[Uid("").Length..]}>{r.Copy}").ToArray();
+
+    private async Task<(string Status, int? Selected)> SelectionAsync(long request) =>
+        await _db.ScalarRowAsync<(string, int?)>("SELECT Status, SelectedSeriesCount FROM mvr.Request WHERE RequestPk = @request", new { request });
+
+    /// <summary>The series UIDs (as suffixes) a copy's stored POST body asks MIM for, in the order sent.</summary>
+    private static string[] PayloadSeries(string payloadJson)
+    {
+        using var doc = JsonDocument.Parse(payloadJson);
+        return doc.RootElement.GetProperty("seriesToMove").GetProperty("seriesFilter").GetProperty("filters").EnumerateArray()
+            .Select(f => f.GetProperty("value").GetString()![Uid("").Length..]).ToArray();
+    }
+
+    [Fact]
+    public async Task Two_requests_that_select_the_same_series_share_one_copy()
+    {
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        var b = await PendingRequestAsync(job, "R-B", 3, Ref.AddDays(1));
+        var retrieval = await RetrievalAsync(job, TransferStatus.Finished, a, b);
+        await RetrievedAsync(retrieval, "9.1", Ref);
+        await RetrievedAsync(retrieval, "9.2", Ref);
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        // The first request queues the copy; the second selects the same series and points at that copy.
+        var copy = Assert.Single(await CopiesAsync(job));
+        Assert.Equal((a, TransferStatus.Pending, 2), (copy.RequestPk, copy.Status, copy.Expected));
+        Assert.Equal(new[] { "9.1", "9.2" }, PayloadSeries(copy.Payload).Order());
+        foreach (var request in new[] { a, b })
+        {
+            Assert.Equal((RequestStatus.Copying, 2), await SelectionAsync(request));
+            Assert.Equal(new[] { $"9.1>{copy.TransferId}", $"9.2>{copy.TransferId}" }, await SelectedSeriesAsync(request));
+        }
+    }
+
+    [Fact]
+    public async Task A_request_queues_only_the_series_another_request_has_not_queued()
+    {
+        // Three studies two days apart: request A's window holds the first two, request B's the last two.
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        var b = await PendingRequestAsync(job, "R-B", 3, Ref.AddDays(4));
+        var retrieval = await RetrievalAsync(job, TransferStatus.Finished, a, b);
+        await RetrievedAsync(retrieval, "9.1", Ref);
+        await RetrievedAsync(retrieval, "9.2", Ref.AddDays(2));
+        await RetrievedAsync(retrieval, "9.3", Ref.AddDays(4));
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        var copies = await CopiesAsync(job);
+        Assert.Equal(2, copies.Count);
+        var (first, second) = (copies[0], copies[1]);
+        Assert.Equal((a, 2), (first.RequestPk, first.Expected));
+        Assert.Equal(new[] { "9.1", "9.2" }, PayloadSeries(first.Payload).Order());
+        Assert.Equal((b, 1), (second.RequestPk, second.Expected));
+        Assert.Equal(new[] { "9.3" }, PayloadSeries(second.Payload));
+        Assert.Equal(new[] { $"9.1>{first.TransferId}", $"9.2>{first.TransferId}" }, await SelectedSeriesAsync(a));
+        Assert.Equal(new[] { $"9.2>{first.TransferId}", $"9.3>{second.TransferId}" }, await SelectedSeriesAsync(b));
+        Assert.Equal((RequestStatus.Copying, 2), await SelectionAsync(b));
+    }
+
+    [Theory]
+    [InlineData(TransferStatus.Failed)]
+    [InlineData(TransferStatus.Cancelled)]
+    public async Task A_series_whose_earlier_copy_failed_or_was_cancelled_is_queued_again(string earlierStatus)
+    {
+        var job = await SelectingJobAsync();
+        var earlier = await CopyingRequestAsync(job, "R-EARLIER");
+        var dead = await _db.SeedTransferAsync(job, earlierStatus, "COPY");
+        await SeriesForCopyAsync(earlier, dead, "9.1");
+        var b = await PendingRequestAsync(job, "R-B", 3, Ref);
+        var retrieval = await RetrievalAsync(job, TransferStatus.Finished, b);
+        await RetrievedAsync(retrieval, "9.1", Ref);
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        var fresh = Assert.Single(await CopiesAsync(job), c => c.TransferId != dead);
+        Assert.Equal((b, TransferStatus.Pending, 1), (fresh.RequestPk, fresh.Status, fresh.Expected));
+        Assert.Equal(new[] { $"9.1>{fresh.TransferId}" }, await SelectedSeriesAsync(b));
+    }
+
+    [Fact]
+    public async Task Selected_series_are_split_into_copies_of_the_configured_size()
+    {
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        var retrieval = await RetrievalAsync(job, TransferStatus.Finished, a);
+        foreach (var suffix in new[] { "9.1", "9.2", "9.3", "9.4", "9.5" }) await RetrievedAsync(retrieval, suffix, Ref);
+
+        await Engine(new ServiceOptions { MaxSeriesPerCopyRequest = 2 }).RunSelectionAsync(CancellationToken.None);
+
+        // Each copy expects exactly the series its POST body names, and every selected series points at the copy that names it.
+        var copies = await CopiesAsync(job);
+        Assert.Equal(new int?[] { 2, 2, 1 }, copies.Select(c => c.Expected));
+        Assert.All(copies, c => Assert.Equal(c.Expected, PayloadSeries(c.Payload).Length));
+        Assert.Equal(new[] { "9.1", "9.2", "9.3", "9.4", "9.5" }, copies.SelectMany(c => PayloadSeries(c.Payload)).Order());
+        var pointers = copies.SelectMany(c => PayloadSeries(c.Payload).Select(s => $"{s}>{c.TransferId}")).Order().ToArray();
+        Assert.Equal(pointers, await SelectedSeriesAsync(a));
+        Assert.Equal((RequestStatus.Copying, 5), await SelectionAsync(a));
+    }
+
+    [Fact]
+    public async Task A_copy_is_sent_from_the_jobs_staging_list_to_its_destination()
+    {
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        await RetrievedAsync(await RetrievalAsync(job, TransferStatus.Finished, a), "9.1", Ref);
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        using var body = JsonDocument.Parse(Assert.Single(await CopiesAsync(job)).Payload);
+        Assert.Equal("LIST", body.RootElement.GetProperty("seriesToMove").GetProperty("dataLocationIdentifier").GetProperty("patientListName").GetString());
+        Assert.Equal("DST", body.RootElement.GetProperty("destination").GetProperty("patientListName").GetString());
+        Assert.Equal("COPY", body.RootElement.GetProperty("type").GetString());
+    }
+
+    [Fact]
+    public async Task A_request_waits_until_every_one_of_its_retrievals_has_ended()
+    {
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        await RetrievedAsync(await RetrievalAsync(job, TransferStatus.Finished, a), "9.1", Ref);
+        await RetrievalAsync(job, TransferStatus.Submitted, a);
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        Assert.Equal((RequestStatus.Pending, (int?)null), await SelectionAsync(a));
+        Assert.Empty(await CopiesAsync(job));
+    }
+
+    [Fact]
+    public async Task A_request_with_a_failed_retrieval_fails_and_queues_no_copy()
+    {
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        await RetrievedAsync(await RetrievalAsync(job, TransferStatus.Finished, a), "9.1", Ref);
+        var failed = await RetrievalAsync(job, TransferStatus.Failed, a);
+        await _db.ExecAsync("UPDATE mvr.Transfer SET FailureReason = N'FAILED: synthetic reason' WHERE TransferId = @failed", new { failed });
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        Assert.Equal((RequestStatus.Failed, "VNA retrieval failed: FAILED: synthetic reason"), await RequestAsync(a));
+        Assert.Empty(await CopiesAsync(job));
+        Assert.Empty(await SelectedSeriesAsync(a));
+    }
+
+    [Fact]
+    public async Task A_request_held_for_review_points_none_of_its_series_at_another_requests_copy()
+    {
+        // Series 9.1 is in both windows. Request B's window also holds a series with another Patient ID, so B is held for review.
+        var job = await SelectingJobAsync();
+        var a = await PendingRequestAsync(job, "R-A", 2, Ref);
+        var b = await PendingRequestAsync(job, "R-B", 3, Ref.AddDays(4));
+        var retrieval = await RetrievalAsync(job, TransferStatus.Finished, a, b);
+        await RetrievedAsync(retrieval, "9.1", Ref.AddDays(2));
+        await RetrievedAsync(retrieval, "9.9", Ref.AddDays(5), patientId: "SYNTH0002");
+
+        await Engine().RunSelectionAsync(CancellationToken.None);
+
+        var copy = Assert.Single(await CopiesAsync(job));
+        Assert.Equal((a, 1), (copy.RequestPk, copy.Expected));
+        Assert.Equal(new[] { $"9.1>{copy.TransferId}" }, await SelectedSeriesAsync(a));
+        Assert.Equal((RequestStatus.Review, 0), await SelectionAsync(b));
+        // B's decisions are stored, none selected and none pointing at a copy, although 9.1 is queued for request A.
+        Assert.Equal(new[] { "9.1|HELD_PATIENT_ID_MISMATCH|False|", "9.9|PATIENT_ID_MISMATCH|False|" },
+            (await _db.RowsAsync<(string Uid, string Reason, bool Selected, long? Copy)>(
+                "SELECT SeriesInstanceUid, Reason, Selected, CopyTransferId FROM mvr.RequestSeries WHERE RequestPk = @b ORDER BY SeriesInstanceUid", new { b }))
+            .Select(r => $"{r.Uid[Uid("").Length..]}|{r.Reason}|{r.Selected}|{r.Copy}"));
     }
 
     // Issue #11: many warned copies of one request fold into one summary -------------------------
@@ -943,34 +1177,5 @@ public sealed class OrchestratorTests : IAsyncLifetime
         var rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Submitted, rec.Status);
         Assert.Equal(39, rec.AdditionalMimJobIds!.Split(',').Length);
-    }
-
-    /// <summary>Routes requests by relative path; records POSTs.</summary>
-    private sealed class FakeMim : IHttpClientFactory
-    {
-        public Dictionary<string, Func<(HttpStatusCode, string)>> Get { get; } = new();
-        public Dictionary<string, object[]> RecentActivity { get; } = new();
-        public Func<(HttpStatusCode, string)> Post { get; set; } = () => (HttpStatusCode.InternalServerError, "");
-        public int PostCount;
-
-        public HttpClient CreateClient(string name) => new(new Handler(this)) { BaseAddress = new Uri("https://mim.test/api/") };
-
-        private sealed class Handler(FakeMim mim) : HttpMessageHandler
-        {
-            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            {
-                var path = request.RequestUri!.AbsolutePath["/api/".Length..];
-                (HttpStatusCode Status, string Body) r;
-                if (request.Method == HttpMethod.Post) { Interlocked.Increment(ref mim.PostCount); r = mim.Post(); }
-                else if (path.StartsWith("recent-activity/", StringComparison.Ordinal))
-                {
-                    var status = path["recent-activity/".Length..];
-                    r = (HttpStatusCode.OK, JsonSerializer.Serialize(new { jobs = mim.RecentActivity.GetValueOrDefault(status, Array.Empty<object>()) }));
-                }
-                else if (mim.Get.TryGetValue(Uri.UnescapeDataString(path), out var f)) r = f();
-                else r = (HttpStatusCode.NotFound, "");
-                return Task.FromResult(new HttpResponseMessage(r.Status) { Content = new StringContent(r.Body) });
-            }
-        }
     }
 }
