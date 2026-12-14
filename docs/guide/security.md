@@ -214,5 +214,5 @@ Decisions are those of the project owner on 2026-12-04, unless stated otherwise.
 
 Other protections in place: all SQL is parameterised constant text; job files are decoded strictly and limited to 10 MB
 and 2,000 rows (by default); destinations, sources and staging locations must be on allow-lists; `MOVE` is disabled by
-default and always refused from the clinical staging list; one engine per database; and every transfer state change is
-a compare-and-swap in SQL.
+default and always refused from the clinical staging list; one engine per database; and every transfer state change,
+and a job's close and cancellation, is a compare-and-swap in SQL.

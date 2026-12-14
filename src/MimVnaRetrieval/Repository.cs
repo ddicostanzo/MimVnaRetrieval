@@ -526,23 +526,33 @@ WHERE JobId = @jobId AND Status = 'VALIDATED'", new { jobId }, ct));
 
     /// <summary>
     /// Sets a job's final status and CompletedAt and writes the audit event of the close, in one transaction. A stop or
-    /// error part-way writes neither, so the job stays active and the next pass closes it again. Unconditional: there is
-    /// no check of the current status.
+    /// error part-way writes neither, so the job stays active and the next pass closes it again. Compare-and-swap: only
+    /// a VALIDATED or RUNNING job without a cancel request is closed, so a caller working from a stale job record cannot
+    /// overwrite a final status or close a job whose cancel request arrived after it was read.
     /// </summary>
     /// <param name="jobId">mvr.Job.JobId.</param>
     /// <param name="status">A final <see cref="JobStatus"/> value (COMPLETED or COMPLETED_WITH_ISSUES).</param>
     /// <param name="eventType">The audit event type: JOB_ followed by the status, as the engine builds it.</param>
     /// <param name="detail">Audit detail (the request counts), truncated to 2000 characters.</param>
     /// <param name="ct">Cancels the database calls.</param>
-    public async Task CompleteJobAsync(long jobId, string status, string eventType, string detail, CancellationToken ct)
+    /// <returns>True when the job was closed and its event written; false when the job was no longer active or had a cancel request, with nothing written.</returns>
+    public async Task<bool> CompleteJobAsync(long jobId, string status, string eventType, string detail, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
-        await cn.ExecuteAsync(Cmd("UPDATE mvr.Job SET Status = @status, CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId",
+        var closed = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Job SET Status = @status, CompletedAt = SYSDATETIMEOFFSET()
+WHERE JobId = @jobId AND Status IN ('VALIDATED','RUNNING') AND CancelRequested = 0",
             new { jobId, status }, ct, tx));
+        if (closed != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
         await cn.ExecuteAsync(Cmd("INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, @eventType, @detail)",
             new { jobId, eventType, detail = MimAssistantClient.Truncate(detail, 2000) }, ct, tx));
         await tx.CommitAsync(ct);
+        return true;
     }
 
     /// <summary>Sets mvr.Job.ResultsWritten and, when given, replaces ProcessingFilePath (the file moved when it was archived).</summary>
@@ -582,20 +592,31 @@ SELECT @n;", new { jobId, requestedBy = MimAssistantClient.Truncate(requestedBy,
     /// </summary>
     /// <param name="jobId">mvr.Job.JobId.</param>
     /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the job was cancelled and its event written; false when the job was no longer VALIDATED or RUNNING, with nothing written.</returns>
     /// <remarks>
-    /// One transaction: PENDING transfers become CANCELLED, PENDING and COPYING requests become CANCELLED, the job becomes
+    /// One transaction: the job becomes CANCELLED, PENDING transfers become CANCELLED, PENDING and COPYING requests become
     /// CANCELLED, and the JOB_CANCELLED event is written. A stop or error part-way writes none of it, so the job stays
     /// active with its cancel request and the next pass cancels it again. Transfers already UNKNOWN or SUBMITTED are left
-    /// as they are. The job update has no status guard.
+    /// as they are. Compare-and-swap: the job update comes first and only applies to a VALIDATED or RUNNING job; when it
+    /// does not apply, the transfers and requests are not touched either, so a caller working from a stale job record
+    /// cannot overwrite a final status.
     /// A cancelled request's message is "Job cancelled." followed by its existing message, so unlisted-series warnings
     /// already added by finished copies stay; the two are composed by <see cref="RequestMessage.WithFailureLead"/>.
     /// </remarks>
-    public async Task CancelJobWorkAsync(long jobId, CancellationToken ct)
+    public async Task<bool> CancelJobWorkAsync(long jobId, CancellationToken ct)
     {
         const string lead = "Job cancelled."; // also the whole message of a request without one (the UPDATE below)
         const string auditDetail = "Pending work cancelled. Transfers already submitted to MIM continue to completion and are still tracked.";
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var cancelled = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET()
+WHERE JobId = @jobId AND Status IN ('VALIDATED','RUNNING')", new { jobId }, ct, tx));
+        if (cancelled != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
         var withMessage = await cn.QueryAsync<(long RequestPk, string Message)>(Cmd(@"
 SELECT RequestPk, Message FROM mvr.Request WITH (UPDLOCK, ROWLOCK)
 WHERE JobId = @jobId AND Status IN ('PENDING','COPYING') AND LEN(Message) > 0 ORDER BY RequestPk", new { jobId }, ct, tx));
@@ -609,9 +630,9 @@ UPDATE mvr.Transfer SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET(),
 WHERE JobId = @jobId AND Status = 'PENDING';
 UPDATE mvr.Request SET Status = 'CANCELLED', Message = N'Job cancelled.', UpdatedAt = SYSDATETIMEOFFSET()
 WHERE JobId = @jobId AND Status IN ('PENDING','COPYING');
-UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId;
 INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_CANCELLED', @auditDetail);", new { jobId, auditDetail }, ct, tx));
         await tx.CommitAsync(ct);
+        return true;
     }
 
     /// <summary>Counts a job's requests that are not yet terminal (not COMPLETED, NO_MATCH, REVIEW_REQUIRED, FAILED or CANCELLED).</summary>
