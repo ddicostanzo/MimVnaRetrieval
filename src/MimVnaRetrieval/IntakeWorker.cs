@@ -68,7 +68,7 @@ public sealed class IntakeWorker : BackgroundService
             {
                 if (await _guard.EnsureHeldAsync(ct))
                 {
-                    ScanInbox();
+                    ScanInbox(DateTime.UtcNow);
                     await IngestProcessingAsync(ct);
                 }
             }
@@ -80,9 +80,16 @@ public sealed class IntakeWorker : BackgroundService
         }
     }
 
-    private void ScanInbox()
+    /// <summary>
+    /// Step 1 of a cycle: moves each *JobFileExtension file in the Inbox to Processing, as "yyyyMMdd-HHmmss_{name}" (local time),
+    /// once an earlier scan saw it with the same size and write time at least FileStableSeconds before <paramref name="now"/>.
+    /// A file seen for the first time, or changed since the last scan, starts its wait at <paramref name="now"/>. A file that
+    /// cannot be moved (locked, or no permission) stays in the Inbox and is tried again on the next scan. A file that has left
+    /// the Inbox is forgotten, so a later file of the same name waits in full.
+    /// </summary>
+    /// <param name="now">The time of this scan, in UTC. The worker passes the current time; tests pass their own.</param>
+    internal void ScanInbox(DateTime now)
     {
-        var now = DateTime.UtcNow;
         var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var path in Directory.EnumerateFiles(_opt.InboxPath, "*" + _opt.JobFileExtension))
@@ -111,7 +118,16 @@ public sealed class IntakeWorker : BackgroundService
         foreach (var gone in _seen.Keys.Where(k => !present.Contains(k)).ToList()) _seen.Remove(gone);
     }
 
-    private Task IngestProcessingAsync(CancellationToken ct)
+    /// <summary>
+    /// Step 2 of a cycle: ingests each *JobFileExtension file in Processing, in name order, that no job row refers to yet. A file
+    /// either becomes a job (and stays in Processing), is rejected (original to Archive, report to Rejected), or is left in
+    /// Processing for the next cycle after a transient problem. One file's failure never stops the files after it
+    /// (<see cref="ProcessEachAsync"/>).
+    /// </summary>
+    /// <param name="ct">Service shutdown token.</param>
+    /// <returns>A task that completes when every file has been handled.</returns>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
+    internal Task IngestProcessingAsync(CancellationToken ct)
     {
         var files = Directory.EnumerateFiles(_opt.ProcessingPath, "*" + _opt.JobFileExtension).OrderBy(p => p).ToList();
         _transientFailures.Retain(files);

@@ -594,7 +594,16 @@ public sealed class Orchestrator : BackgroundService
     }
 
     // 5 ----------------------------------------------------------------------------------------
-    private async Task RunSelectionAsync(CancellationToken ct)
+    /// <summary>
+    /// Pass 5: decides every PENDING request whose retrievals have all ended. A failed retrieval makes the request FAILED and a
+    /// cancelled one CANCELLED. Otherwise <see cref="SelectionEngine"/> chooses the series, and for a COPYING outcome the selected
+    /// series that no live COPY transfer of the job already carries are queued, MaxSeriesPerCopyRequest per transfer. A series
+    /// another request of the job already queued is not queued again: the request points at that transfer. The new transfers, the
+    /// decisions and the request's status are saved in one transaction. An unexpected error on one request is logged and the
+    /// loop moves to the next.
+    /// </summary>
+    /// <param name="ct">Cancels the database calls.</param>
+    internal async Task RunSelectionAsync(CancellationToken ct)
     {
         foreach (var req in await _repo.GetRequestsReadyForSelectionAsync(ct))
             await IsolateAsync($"Selection for request {req.RequestPk}", () => SelectOneAsync(req, ct), ct);
