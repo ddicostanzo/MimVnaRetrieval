@@ -159,15 +159,24 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `COPY_SERIES_UNLISTED` | `Orchestrator`, when a copy finishes in MIM but its job history leaves out some requested series | How many series were listed and requested, and the unlisted ones by count and modality (no UIDs). The transfer is `FINISHED`. |
 | `MIM_JOB_ID_CONFLICT` | `Orchestrator`, when MIM returns a job ID another transfer already tracks | The job ID and a note that the transfer was not resubmitted. |
 
-`JOB_ACCEPTED`, `JOB_WARNING`, `RESUBMIT`, `TRANSFER_FAILED`, `TRANSFER_STALLED` and `COPY_SERIES_UNLISTED` are
-written in the same SQL transaction as the change they record, so neither exists without the other. The other events
-are written as a separate statement, after any change they record.
+`JOB_ACCEPTED`, `JOB_WARNING`, `JOB_CANCELLED`, `JOB_COMPLETED`, `JOB_COMPLETED_WITH_ISSUES`, `RECONCILED`, `RESUBMIT`,
+`TRANSFER_FAILED`, `TRANSFER_STALLED` and `COPY_SERIES_UNLISTED` are written in the same SQL transaction as the change
+they record, so neither exists without the other.
+
+`TRANSFER_REJECTED` and `MIM_JOB_ID_CONFLICT` are deliberately **not** in a transaction with the `FAILED` mark they
+record. MIM has already answered, and a transfer left `UNKNOWN` by a rolled-back mark could be submitted again. The
+mark is committed first; the event is written straight after it in the same SQL batch, and only when the mark was
+applied. If writing the event fails, the transfer is `FAILED` without its event: the reason is still in the transfer's
+`FailureReason`, and the error is in the service log.
+
+`CANCEL_REQUESTED` is written in the same SQL batch as the flag, straight after it. `SUBMIT_UNCERTAIN` records no
+change of its own: the transfer was already marked `UNKNOWN` before the POST.
 
 How these events are found: the literals passed to `AuditAsync`, the event type inside each SQL statement that
 inserts into `mvr.AuditEvent` (such as `CANCEL_REQUESTED` and `JOB_ACCEPTED`), and `JOB_` plus a terminal job status
 as the engine builds it. Of the three terminal job statuses, only `COMPLETED` and `COMPLETED_WITH_ISSUES` go through
-that path; `JOB_CANCELLED` is a literal written when the cancellation is applied (the job is already `CANCELLED` by
-then, so it is never closed by the same path).
+that path; `JOB_CANCELLED` is a literal in the SQL that applies the cancellation (a cancelled job is no longer active,
+so it is never closed by the same path).
 
 What is **not** audited in `mvr.AuditEvent`: files that are rejected before a job exists (the record is the event log
 line, the report in `Rejected` and the original in `Archive`), and the retrieval and copy work itself (that is the
