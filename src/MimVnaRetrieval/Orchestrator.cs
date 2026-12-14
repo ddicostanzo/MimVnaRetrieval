@@ -111,26 +111,46 @@ public sealed class Orchestrator : BackgroundService
         catch (Exception ex) { _log.LogError(ex, "{What} failed; continuing with the next item.", what); }
     }
 
+    /// <summary>How <see cref="MarkSubmittedOrFlagConflictAsync"/> left a transfer.</summary>
+    private enum SubmitMark
+    {
+        /// <summary>The transfer is SUBMITTED with the MIM job IDs.</summary>
+        Marked,
+        /// <summary>The row was no longer UNKNOWN under this claim (a stale writer); nothing was written.</summary>
+        Refused,
+        /// <summary>Another transfer already tracks the first job ID; the transfer was failed for manual review.</summary>
+        Conflict
+    }
+
     /// <summary>
-    /// UNKNOWN -> SUBMITTED with the given MIM job IDs. If MIM returned a job ID that another transfer already
-    /// tracks (unique index), the transfer is failed for manual review rather than left UNKNOWN, where it could
-    /// eventually be resubmitted.
+    /// UNKNOWN -> SUBMITTED with the given MIM job IDs. With <paramref name="reconciledDetail"/> (an adoption by
+    /// reconciliation) the mark and a RECONCILED audit event are written in one transaction. If MIM returned a job ID that
+    /// another transfer already tracks (unique index), the transfer is failed for manual review rather than left UNKNOWN,
+    /// where it could eventually be resubmitted: the FAILED mark commits first and MIM_JOB_ID_CONFLICT is audited after it.
     /// </summary>
-    private async Task<bool> MarkSubmittedOrFlagConflictAsync(TransferRecord t, IReadOnlyList<string> jobIds, CancellationToken ct)
+    private async Task<SubmitMark> MarkSubmittedOrFlagConflictAsync(TransferRecord t, IReadOnlyList<string> jobIds, string? reconciledDetail,
+        CancellationToken ct)
     {
         var additional = jobIds.Count > 1 ? string.Join(",", jobIds.Skip(1)) : null;
         try
         {
-            await _repo.MarkSubmittedAsync(t.TransferId, t.ClaimToken, jobIds[0], additional, ct);
-            return true;
+            var marked = reconciledDetail is null
+                ? await _repo.MarkSubmittedAsync(t.TransferId, t.ClaimToken, jobIds[0], additional, ct)
+                : await _repo.MarkReconciledWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, jobIds[0], additional, reconciledDetail, ct);
+            if (marked) return SubmitMark.Marked;
+            _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; MIM job {MimJobId} was not recorded on it.",
+                t.JobId, t.TransferId, jobIds[0]);
+            return SubmitMark.Refused;
         }
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
         {
             var why = $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM.";
-            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, why, ct);
-            await _repo.AuditAsync(t.JobId, t.TransferId, "MIM_JOB_ID_CONFLICT", why, ct);
-            _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
-            return false;
+            if (await _repo.FailConflictingTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, why, ct))
+                _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
+            else
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the conflict on MIM job {MimJobId} was not recorded on it.",
+                    t.JobId, t.TransferId, jobIds[0]);
+            return SubmitMark.Conflict;
         }
     }
 
@@ -138,15 +158,23 @@ public sealed class Orchestrator : BackgroundService
         ex is HttpRequestException || ex is MimApiException || (ex is TaskCanceledException && !ct.IsCancellationRequested);
 
     // 1 ----------------------------------------------------------------------------------------
-    private async Task ApplyCancellationsAsync(CancellationToken ct)
+    /// <summary>
+    /// Pass 1: cancels the pending work of every VALIDATED or RUNNING job with a cancel request. The job's PENDING transfers
+    /// and its PENDING and COPYING requests become CANCELLED, the job becomes CANCELLED and JOB_CANCELLED is audited, all in
+    /// one transaction, so a failure part-way leaves the job active with its cancel request for the next tick. An unexpected
+    /// error on one job is logged and the loop moves to the next.
+    /// </summary>
+    /// <param name="ct">Cancels the database calls.</param>
+    internal async Task ApplyCancellationsAsync(CancellationToken ct)
     {
         foreach (var job in await _repo.GetJobsByStatusAsync(new[] { JobStatus.Validated, JobStatus.Running }, ct))
         {
             if (!job.CancelRequested) continue;
-            await _repo.CancelJobWorkAsync(job.JobId, ct);
-            await _repo.AuditAsync(job.JobId, null, "JOB_CANCELLED",
-                "Pending work cancelled. Transfers already submitted to MIM continue to completion and are still tracked.", ct);
-            _log.LogWarning("Job {JobId} cancelled.", job.JobId);
+            await IsolateAsync($"Cancelling job {job.JobId}", async () =>
+            {
+                await _repo.CancelJobWorkAsync(job.JobId, ct);
+                _log.LogWarning("Job {JobId} cancelled.", job.JobId);
+            }, ct);
         }
     }
 
@@ -341,8 +369,8 @@ public sealed class Orchestrator : BackgroundService
     /// Transfer". For each transfer: adopt matching MIM job(s) (SUBMITTED, audited RECONCILED); otherwise do nothing until the
     /// transfer is older than ReconcileGraceMinutes; then, if a possible match exists (possible &gt; 0), hold and FAIL only after the
     /// stall limit; if nothing fits, requeue for resubmission while Attempts is below MaxSubmitAttempts, else FAIL.
-    /// A FAIL or a requeue here is written with its audit event (TRANSFER_FAILED, RESUBMIT) in one transaction, so a failure
-    /// part-way leaves the transfer UNKNOWN. If MIM cannot be queried the whole pass is deferred.
+    /// An adoption, a FAIL or a requeue here is written with its audit event (RECONCILED, TRANSFER_FAILED, RESUBMIT) in one
+    /// transaction, so a failure part-way leaves the transfer UNKNOWN. If MIM cannot be queried the whole pass is deferred.
     /// </summary>
     /// <param name="ct">Cancels the database and MIM calls.</param>
     internal async Task ReconcileUnknownAsync(CancellationToken ct)
@@ -376,9 +404,7 @@ public sealed class Orchestrator : BackgroundService
         {
             var ids = matches.Select(m => m.JobId!).ToList();
             foreach (var id in ids) recent.Remove(id);
-            if (await MarkSubmittedOrFlagConflictAsync(t, ids, ct))
-                await _repo.AuditAsync(t.JobId, t.TransferId, "RECONCILED",
-                    $"Adopted MIM job(s) {string.Join(", ", ids)} after an uncertain submission.", ct);
+            await MarkSubmittedOrFlagConflictAsync(t, ids, $"Adopted MIM job(s) {string.Join(", ", ids)} after an uncertain submission.", ct);
             return;
         }
 
@@ -494,6 +520,8 @@ public sealed class Orchestrator : BackgroundService
     /// NoSeries, a retrieval ends NO_SERIES, a copy is requeued after CopyNoSeriesRetryMinutes until MaxSubmitAttempts and then
     /// FAILED; Rejected, FAILED; Uncertain, left UNKNOWN for reconciliation; NotSent (token or throttling problem), the transfer
     /// is put back without using an attempt and both submit passes pause for 5 minutes. Does nothing while paused.
+    /// The FAILED mark of a rejection or of a job ID conflict commits before its audit event (TRANSFER_REJECTED,
+    /// MIM_JOB_ID_CONFLICT) and is never rolled back: MIM has answered, and a transfer left UNKNOWN could be submitted again.
     /// </summary>
     /// <param name="kind">The transfer kind to submit: "RETRIEVE" (VNA to staging) or "COPY" (staging list to destination).</param>
     /// <param name="globalLimit">Most transfers of this kind allowed to be active at once (MaxConcurrentRetrievals or MaxConcurrentCopies).</param>
@@ -555,11 +583,14 @@ public sealed class Orchestrator : BackgroundService
             switch (result.Outcome)
             {
                 case TransferOutcome.Accepted:
-                    if (!await MarkSubmittedOrFlagConflictAsync(t, result.JobIds, ct)) break;
+                    var mark = await MarkSubmittedOrFlagConflictAsync(t, result.JobIds, null, ct);
+                    if (mark == SubmitMark.Conflict) break;
+                    // A refused mark still takes a slot: MIM accepted a job for this transfer, whichever claim now holds the row.
                     slots--;
                     perJob[t.JobId] = jobActive + 1;
-                    _log.LogInformation("Job {JobId}: {Kind} transfer {TransferId} accepted as MIM job {MimJobId}.",
-                        t.JobId, kind, t.TransferId, result.JobIds[0]);
+                    if (mark == SubmitMark.Marked)
+                        _log.LogInformation("Job {JobId}: {Kind} transfer {TransferId} accepted as MIM job {MimJobId}.",
+                            t.JobId, kind, t.TransferId, result.JobIds[0]);
                     break;
 
                 case TransferOutcome.NoSeries when kind == "RETRIEVE":
@@ -577,9 +608,8 @@ public sealed class Orchestrator : BackgroundService
                     break;
 
                 case TransferOutcome.Rejected:
-                    var reason = $"{result.ErrorCode}: {result.Message}";
-                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, reason, ct);
-                    await _repo.AuditAsync(t.JobId, t.TransferId, "TRANSFER_REJECTED", reason, ct);
+                    // MIM has answered, so the FAILED mark commits first and the audit event follows it (never one transaction).
+                    await _repo.FailRejectedTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, $"{result.ErrorCode}: {result.Message}", ct);
                     break;
 
                 default: // Uncertain: row stays UNKNOWN and is reconciled; never resent immediately.
@@ -701,27 +731,34 @@ public sealed class Orchestrator : BackgroundService
     /// Pass 8: closes every VALIDATED or RUNNING job whose requests are all terminal and which has no transfer in flight, then
     /// writes the result files of finished jobs. The job is COMPLETED_WITH_ISSUES when any request is FAILED or REVIEW_REQUIRED,
     /// or when any copy finished with an unlisted-series warning; the audit detail then ends with UNLISTED_COPIES=n.
+    /// The final status and its audit event (JOB_ plus the status) are written in one transaction, so a failure part-way
+    /// leaves the job active for the next tick. An unexpected error on one job is logged and the loop moves to the next.
+    /// A job with a cancel request is not closed here: pass 1 of the next tick cancels it.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task CloseJobsAsync(CancellationToken ct)
     {
         foreach (var job in await _repo.GetJobsByStatusAsync(new[] { JobStatus.Validated, JobStatus.Running }, ct))
-        {
-            if (await _repo.CountOpenRequestsAsync(job.JobId, ct) > 0) continue;
-            if (await _repo.CountActiveTransfersForJobAsync(job.JobId, ct) > 0) continue;
-
-            var counts = await _repo.GetRequestStatusCountsAsync(job.JobId, ct);
-            var warnedCopies = await _repo.CountWarnedCopiesForJobAsync(job.JobId, ct);
-            bool issues = counts.ContainsKey(RequestStatus.Failed) || counts.ContainsKey(RequestStatus.Review) || warnedCopies > 0;
-            var status = issues ? JobStatus.CompletedWithIssues : JobStatus.Completed;
-            var detail = string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}"));
-            if (warnedCopies > 0) detail += (detail.Length > 0 ? ", " : "") + $"UNLISTED_COPIES={warnedCopies}";
-            await _repo.CompleteJobAsync(job.JobId, status, ct);
-            await _repo.AuditAsync(job.JobId, null, "JOB_" + status, detail, ct);
-            _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
-        }
+            await IsolateAsync($"Closing job {job.JobId}", () => CloseJobAsync(job, ct), ct);
 
         foreach (var job in await _repo.GetJobsNeedingResultsAsync(ct))
             await IsolateAsync($"Writing results for job {job.JobId} (will retry)", () => _writer.WriteAsync(job, ct), ct);
+    }
+
+    private async Task CloseJobAsync(JobRecord job, CancellationToken ct)
+    {
+        // A job still waiting for its cancellation (requested mid-tick, or pass 1 failed) is left for pass 1 of the next tick.
+        if (job.CancelRequested) return;
+        if (await _repo.CountOpenRequestsAsync(job.JobId, ct) > 0) return;
+        if (await _repo.CountActiveTransfersForJobAsync(job.JobId, ct) > 0) return;
+
+        var counts = await _repo.GetRequestStatusCountsAsync(job.JobId, ct);
+        var warnedCopies = await _repo.CountWarnedCopiesForJobAsync(job.JobId, ct);
+        bool issues = counts.ContainsKey(RequestStatus.Failed) || counts.ContainsKey(RequestStatus.Review) || warnedCopies > 0;
+        var status = issues ? JobStatus.CompletedWithIssues : JobStatus.Completed;
+        var detail = string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}"));
+        if (warnedCopies > 0) detail += (detail.Length > 0 ? ", " : "") + $"UNLISTED_COPIES={warnedCopies}";
+        await _repo.CompleteJobAsync(job.JobId, status, "JOB_" + status, detail, ct);
+        _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
     }
 }

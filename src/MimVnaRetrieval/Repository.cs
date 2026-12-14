@@ -524,15 +524,25 @@ UPDATE mvr.Job SET Status = 'RUNNING', StartedAt = COALESCE(StartedAt, SYSDATETI
 WHERE JobId = @jobId AND Status = 'VALIDATED'", new { jobId }, ct));
     }
 
-    /// <summary>Sets a job's final status and CompletedAt. Unconditional: there is no check of the current status.</summary>
+    /// <summary>
+    /// Sets a job's final status and CompletedAt and writes the audit event of the close, in one transaction. A stop or
+    /// error part-way writes neither, so the job stays active and the next pass closes it again. Unconditional: there is
+    /// no check of the current status.
+    /// </summary>
     /// <param name="jobId">mvr.Job.JobId.</param>
     /// <param name="status">A final <see cref="JobStatus"/> value (COMPLETED or COMPLETED_WITH_ISSUES).</param>
-    /// <param name="ct">Cancels the database call.</param>
-    public async Task CompleteJobAsync(long jobId, string status, CancellationToken ct)
+    /// <param name="eventType">The audit event type: JOB_ followed by the status, as the engine builds it.</param>
+    /// <param name="detail">Audit detail (the request counts), truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    public async Task CompleteJobAsync(long jobId, string status, string eventType, string detail, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
         await cn.ExecuteAsync(Cmd("UPDATE mvr.Job SET Status = @status, CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId",
-            new { jobId, status }, ct));
+            new { jobId, status }, ct, tx));
+        await cn.ExecuteAsync(Cmd("INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, @eventType, @detail)",
+            new { jobId, eventType, detail = MimAssistantClient.Truncate(detail, 2000) }, ct, tx));
+        await tx.CommitAsync(ct);
     }
 
     /// <summary>Sets mvr.Job.ResultsWritten and, when given, replaces ProcessingFilePath (the file moved when it was archived).</summary>
@@ -566,18 +576,24 @@ IF @n = 1
 SELECT @n;", new { jobId, requestedBy = MimAssistantClient.Truncate(requestedBy, 256) }, ct));
     }
 
-    /// <summary>Cancels everything not yet sent to MIM. Already-submitted MIM jobs keep running (the API has no cancel).</summary>
+    /// <summary>
+    /// Cancels everything not yet sent to MIM and writes the JOB_CANCELLED audit event. Already-submitted MIM jobs keep
+    /// running (the API has no cancel).
+    /// </summary>
     /// <param name="jobId">mvr.Job.JobId.</param>
     /// <param name="ct">Cancels the database call.</param>
     /// <remarks>
-    /// One transaction: PENDING transfers become CANCELLED, PENDING and COPYING requests become CANCELLED, and the job becomes
-    /// CANCELLED. Transfers already UNKNOWN or SUBMITTED are left as they are. The job update has no status guard.
+    /// One transaction: PENDING transfers become CANCELLED, PENDING and COPYING requests become CANCELLED, the job becomes
+    /// CANCELLED, and the JOB_CANCELLED event is written. A stop or error part-way writes none of it, so the job stays
+    /// active with its cancel request and the next pass cancels it again. Transfers already UNKNOWN or SUBMITTED are left
+    /// as they are. The job update has no status guard.
     /// A cancelled request's message is "Job cancelled." followed by its existing message, so unlisted-series warnings
     /// already added by finished copies stay; the two are composed by <see cref="RequestMessage.WithFailureLead"/>.
     /// </remarks>
     public async Task CancelJobWorkAsync(long jobId, CancellationToken ct)
     {
         const string lead = "Job cancelled."; // also the whole message of a request without one (the UPDATE below)
+        const string auditDetail = "Pending work cancelled. Transfers already submitted to MIM continue to completion and are still tracked.";
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
         var withMessage = await cn.QueryAsync<(long RequestPk, string Message)>(Cmd(@"
@@ -593,7 +609,8 @@ UPDATE mvr.Transfer SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET(),
 WHERE JobId = @jobId AND Status = 'PENDING';
 UPDATE mvr.Request SET Status = 'CANCELLED', Message = N'Job cancelled.', UpdatedAt = SYSDATETIMEOFFSET()
 WHERE JobId = @jobId AND Status IN ('PENDING','COPYING');
-UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId;", new { jobId }, ct, tx));
+UPDATE mvr.Job SET Status = 'CANCELLED', CompletedAt = SYSDATETIMEOFFSET() WHERE JobId = @jobId;
+INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_CANCELLED', @auditDetail);", new { jobId, auditDetail }, ct, tx));
         await tx.CommitAsync(ct);
     }
 
@@ -757,6 +774,41 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
         return await cn.ExecuteAsync(Cmd(@"
 UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
 WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, mimJobId, additional }, ct)) == 1;
+    }
+
+    /// <summary>
+    /// UNKNOWN -> SUBMITTED for a transfer that adopts MIM job(s) found by reconciliation, with a RECONCILED audit event, in
+    /// one transaction: the guarded mark (as <see cref="MarkSubmittedAsync"/> does it) and the audit row. A stop or error
+    /// part-way writes neither, so the transfer stays UNKNOWN and the next reconciliation pass adopts the job(s) again.
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token from <see cref="BeginSubmitAsync"/>; must still match.</param>
+    /// <param name="mimJobId">First adopted MIM job ID.</param>
+    /// <param name="additional">Further job IDs, comma separated, or null.</param>
+    /// <param name="auditDetail">Detail of the RECONCILED event, truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the row was UNKNOWN with this claim, is now SUBMITTED and the event was written; false for a stale writer, with nothing written.</returns>
+    /// <remarks>The unique index on MimJobId makes the update throw if another transfer already holds that job ID; nothing is written then.</remarks>
+    public async Task<bool> MarkReconciledWithAuditAsync(long jobId, long transferId, Guid? claim, string mimJobId, string? additional,
+        string auditDetail, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var marked = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, mimJobId, additional }, ct, tx));
+        if (marked != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        await cn.ExecuteAsync(Cmd(
+            "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'RECONCILED', @detail)",
+            new { jobId, transferId, detail = MimAssistantClient.Truncate(auditDetail, 2000) }, ct, tx));
+        await tx.CommitAsync(ct);
+        return true;
     }
 
     /// <summary>Records the MIM job status seen on a poll and sets LastCheckedAt. Unconditional: no status or claim check.</summary>
@@ -977,6 +1029,54 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
             new { jobId, transferId, detail = MimAssistantClient.Truncate(auditDetail, 2000) }, ct, tx));
         await tx.CommitAsync(ct);
         return true;
+    }
+
+    private const string InsertTransferRejectedSql =
+        "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_REJECTED', @detail)";
+    private const string InsertJobIdConflictSql =
+        "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'MIM_JOB_ID_CONFLICT', @detail)";
+
+    /// <summary>
+    /// Fails an in-flight transfer whose POST MIM rejected, then writes its TRANSFER_REJECTED audit event, in one SQL batch
+    /// but deliberately not in one transaction. MIM has answered, so the FAILED mark must never be undone: the mark commits
+    /// first and a failed audit insert leaves the transfer FAILED without the event (the reason is still in FailureReason).
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
+    public Task<bool> FailRejectedTransferThenAuditAsync(long jobId, long transferId, Guid? claim, string reason, CancellationToken ct) =>
+        FailThenAuditAsync(InsertTransferRejectedSql, jobId, transferId, claim, reason, ct);
+
+    /// <summary>
+    /// Fails an in-flight transfer for which MIM returned a job ID another transfer already tracks, then writes its
+    /// MIM_JOB_ID_CONFLICT audit event. The same as <see cref="FailRejectedTransferThenAuditAsync"/> apart from the event
+    /// type: the mark commits first, because a transfer left UNKNOWN here could be submitted again.
+    /// </summary>
+    /// <param name="jobId">The transfer's job, stored on the audit event.</param>
+    /// <param name="transferId">mvr.Transfer.TransferId.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
+    /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
+    public Task<bool> FailConflictingTransferThenAuditAsync(long jobId, long transferId, Guid? claim, string reason, CancellationToken ct) =>
+        FailThenAuditAsync(InsertJobIdConflictSql, jobId, transferId, claim, reason, ct);
+
+    // No transaction on purpose: each statement commits on its own, so the audit insert cannot roll the FAILED mark back.
+    private async Task<bool> FailThenAuditAsync(string insertAuditSql, long jobId, long transferId, Guid? claim, string reason,
+        CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return await cn.ExecuteScalarAsync<int>(Cmd($@"
+UPDATE mvr.Transfer SET Status = 'FAILED', SeriesCount = NULL, FailureReason = @detail,
+    CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL));
+DECLARE @n INT = @@ROWCOUNT;
+IF @n = 1
+    {insertAuditSql};
+SELECT @n;", new { jobId, transferId, claim, detail = MimAssistantClient.Truncate(reason, 2000) }, ct)) == 1;
     }
 
     private async Task<bool> FailWithAuditAsync(string insertAuditSql, long jobId, long transferId, Guid? claim, string? mimStatus,

@@ -351,9 +351,9 @@ public sealed class OrchestratorTests : IAsyncLifetime
     // The same for the other state changes of a transfer that carry an audit event: a failed audit insert leaves the
     // transfer as it was, and the next pass writes both -------------------------------------------------------------
 
-    /// <summary>Makes every insert of one audit event type fail, until <see cref="AllowAuditAsync"/>.</summary>
-    private Task FailAuditAsync(string eventType) => _db.ExecAsync($@"CREATE TRIGGER mvr.TestFailAudit ON mvr.AuditEvent AFTER INSERT AS
-        IF EXISTS (SELECT 1 FROM inserted WHERE EventType = '{eventType}') THROW 50000, 'injected failure', 1;");
+    /// <summary>Makes every insert of one audit event type (for one job only, when given) fail, until <see cref="AllowAuditAsync"/>.</summary>
+    private Task FailAuditAsync(string eventType, long? jobId = null) => _db.ExecAsync($@"CREATE TRIGGER mvr.TestFailAudit ON mvr.AuditEvent AFTER INSERT AS
+        IF EXISTS (SELECT 1 FROM inserted WHERE EventType = '{eventType}'{(jobId is null ? "" : $" AND JobId = {jobId}")}) THROW 50000, 'injected failure', 1;");
 
     private Task AllowAuditAsync() => _db.ExecAsync("DROP TRIGGER mvr.TestFailAudit");
 
@@ -485,6 +485,318 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.StartsWith("Submission outcome unknown after 3 attempts", rec.FailureReason);
         Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
         Assert.Equal("", await AuditDetailsAsync(t, "RESUBMIT"));
+    }
+
+    // Issue #27: the five state changes that wrote their audit event as a separate call -----------------------------
+
+    private const string RejectedBody = "{\"machineParsableError\":\"BAD_FILTER\",\"userFriendlyMessage\":\"synthetic\"}";
+    private const string CancelledDetail =
+        "Pending work cancelled. Transfers already submitted to MIM continue to completion and are still tracked.";
+
+    /// <summary>Gives a transfer a new claim token, as another engine instance that claimed it again would. Synchronous: it runs inside a fake MIM answer.</summary>
+    private void TakeClaim(long t)
+    {
+        using var cn = new Microsoft.Data.SqlClient.SqlConnection(_db.ConnectionString);
+        cn.Open();
+        using var cmd = new Microsoft.Data.SqlClient.SqlCommand($"UPDATE mvr.Transfer SET ClaimToken = NEWID() WHERE TransferId = {t}", cn);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    /// <summary>Makes a transfer's submission 15 minutes old: past the reconciliation grace period, so a row still UNKNOWN would be resubmitted.</summary>
+    private Task AgeSubmissionAsync(long t) =>
+        _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -15, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
+
+    /// <summary>A job's own audit events (no transfer) as "TYPE:detail", in order, joined by '|'; empty for none.</summary>
+    private Task<string> JobAuditAsync(long job) => _db.ScalarAsync<string>(
+        @"SELECT COALESCE(STRING_AGG(EventType + ':' + Detail, '|') WITHIN GROUP (ORDER BY AuditEventId), '') FROM mvr.AuditEvent
+          WHERE JobId = @job AND TransferId IS NULL", new { job });
+
+    // TRANSFER_REJECTED and MIM_JOB_ID_CONFLICT: MIM has answered, so the FAILED mark never depends on the audit event.
+
+    [Fact]
+    public async Task A_rejected_transfer_fails_with_one_audit_event_holding_the_reason()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.BadRequest, RejectedBody);
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.StartsWith("BAD_FILTER: ", rec.FailureReason);
+        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_REJECTED"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_rejected_transfer_failed_and_it_is_not_sent_again()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.BadRequest, RejectedBody);
+        await FailAuditAsync("TRANSFER_REJECTED");
+        var engine = Engine();
+
+        var error = await Record.ExceptionAsync(() => engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None));
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.StartsWith("BAD_FILTER: ", rec.FailureReason);
+        Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_REJECTED"));
+        Assert.Contains("injected failure", error?.Message); // the pass reports the failed audit; it does not hide it
+
+        await AllowAuditAsync();
+        await AgeSubmissionAsync(t);
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+        await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        Assert.Equal(1, _mim.PostCount);
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    [Fact]
+    public async Task A_rejection_whose_mark_is_refused_writes_no_audit_event()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () =>
+        {
+            TakeClaim(t); // while the POST is in flight, the row passes to another claim
+            return (HttpStatusCode.BadRequest, RejectedBody);
+        };
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_REJECTED"));
+    }
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_transfer_with_a_job_id_conflict_failed_and_it_is_not_sent_again()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedTransferAsync(job, "J-DUP");
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"J-DUP\"]}");
+        await FailAuditAsync("MIM_JOB_ID_CONFLICT");
+        var engine = Engine();
+
+        var error = await Record.ExceptionAsync(() => engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None));
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Contains("J-DUP", rec.FailureReason);
+        Assert.Equal("", await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
+        Assert.Contains("injected failure", error?.Message);
+
+        await AllowAuditAsync();
+        await AgeSubmissionAsync(t);
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+        await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        Assert.Equal(1, _mim.PostCount);
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    [Fact]
+    public async Task An_adoption_of_a_job_id_another_transfer_tracks_writes_nothing_and_the_transfer_can_then_be_failed()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedTransferAsync(job, "J-DUP");
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Unknown);
+        var repo = _db.CreateRepository();
+
+        var conflict = await Assert.ThrowsAsync<Microsoft.Data.SqlClient.SqlException>(() =>
+            repo.MarkReconciledWithAuditAsync(job, t, null, "J-DUP", null, "synthetic adoption", CancellationToken.None));
+
+        Assert.Contains(conflict.Number, new[] { 2601, 2627 }); // what the engine turns into MIM_JOB_ID_CONFLICT
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.MimJobId);
+        Assert.Equal("", await AuditDetailsAsync(t, "RECONCILED"));
+
+        Assert.True(await repo.FailConflictingTransferThenAuditAsync(job, t, null, "synthetic conflict", CancellationToken.None));
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("synthetic conflict", rec.FailureReason);
+        Assert.Equal("synthetic conflict", await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
+    }
+
+    [Fact]
+    public async Task A_conflict_mark_under_another_claim_is_refused_and_writes_nothing()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Unknown);
+        TakeClaim(t);
+
+        var marked = await _db.CreateRepository().FailConflictingTransferThenAuditAsync(job, t, Guid.NewGuid(), "synthetic conflict", CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.False(marked);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.FailureReason);
+        Assert.Equal("", await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
+    }
+
+    // RECONCILED: the adoption and its audit event are written together.
+
+    [Fact]
+    public async Task A_failed_audit_leaves_an_adoptable_transfer_unknown_and_the_next_pass_adopts_it()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
+        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true) };
+        await FailAuditAsync("RECONCILED");
+        var engine = Engine();
+
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.MimJobId);
+
+        await AllowAuditAsync();
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Submitted, rec.Status);
+        Assert.Equal("J-A", rec.MimJobId);
+        Assert.Equal("Adopted MIM job(s) J-A after an uncertain submission.", await AuditDetailsAsync(t, "RECONCILED"));
+        Assert.Equal(0, _mim.PostCount);
+    }
+
+    [Fact]
+    public async Task An_adoption_whose_mark_is_refused_writes_no_audit_event()
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
+        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true) };
+        var taken = false;
+        _mim.BeforeRecentActivity = () =>
+        {
+            if (taken) return;
+            TakeClaim(t); // after the pass read its list of UNKNOWN transfers, the row passes to another claim
+            taken = true;
+        };
+
+        await Engine().ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.True(taken);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.MimJobId);
+        Assert.Equal("", await AuditDetailsAsync(t, "RECONCILED"));
+    }
+
+    // JOB_CANCELLED: the cancellation and its audit event are written together, one job at a time.
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_job_to_cancel_active_and_the_next_pass_cancels_it()
+    {
+        var job = await _db.SeedJobAsync(cancelRequested: true);
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        var request = await RequestWithStatusAsync(job, "R-P", RequestStatus.Pending);
+        await FailAuditAsync("JOB_CANCELLED");
+        var engine = Engine();
+
+        var error = await Record.ExceptionAsync(() => engine.ApplyCancellationsAsync(CancellationToken.None));
+
+        Assert.Equal(JobStatus.Validated, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal(TransferStatus.Pending, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal((RequestStatus.Pending, null), await RequestAsync(request));
+        Assert.Null(error);
+
+        await AllowAuditAsync();
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal(TransferStatus.Cancelled, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal((RequestStatus.Cancelled, "Job cancelled."), await RequestAsync(request));
+        Assert.Equal("JOB_CANCELLED:" + CancelledDetail, await JobAuditAsync(job));
+    }
+
+    [Fact]
+    public async Task A_job_whose_cancellation_fails_does_not_stop_the_next_job_being_cancelled()
+    {
+        var first = await _db.SeedJobAsync(cancelRequested: true);
+        var second = await _db.SeedJobAsync(cancelRequested: true);
+        await FailAuditAsync("JOB_CANCELLED", first);
+
+        var error = await Record.ExceptionAsync(() => Engine().ApplyCancellationsAsync(CancellationToken.None));
+
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(second)).Status);
+        Assert.Equal("JOB_CANCELLED:" + CancelledDetail, await JobAuditAsync(second));
+        Assert.Equal(JobStatus.Validated, (await _db.GetJobAsync(first)).Status);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public async Task A_job_whose_cancellation_failed_is_not_closed_as_completed_and_is_cancelled_on_the_next_pass()
+    {
+        // Every request is already terminal, so without the cancel request the close pass would complete the job.
+        var job = await _db.SeedJobAsync(cancelRequested: true);
+        await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FailAuditAsync("JOB_CANCELLED");
+        var engine = Engine();
+
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Validated, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal("", await JobAuditAsync(job));
+
+        await AllowAuditAsync();
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal("JOB_CANCELLED:" + CancelledDetail, await JobAuditAsync(job));
+    }
+
+    // JOB_COMPLETED and JOB_COMPLETED_WITH_ISSUES: the close and its audit event are written together, one job at a time.
+
+    [Fact]
+    public async Task A_failed_audit_leaves_a_finished_job_open_and_the_next_pass_closes_it()
+    {
+        var job = await _db.SeedJobAsync();
+        await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FailAuditAsync("JOB_COMPLETED");
+        var engine = Engine();
+
+        var error = await Record.ExceptionAsync(() => engine.CloseJobsAsync(CancellationToken.None));
+
+        var rec = await _db.GetJobAsync(job);
+        Assert.Equal(JobStatus.Validated, rec.Status);
+        Assert.Null(rec.CompletedAt);
+        Assert.Null(error);
+
+        await AllowAuditAsync();
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        rec = await _db.GetJobAsync(job);
+        Assert.Equal(JobStatus.Completed, rec.Status);
+        Assert.NotNull(rec.CompletedAt);
+        Assert.Equal("JOB_COMPLETED:COMPLETED=1", await JobAuditAsync(job));
+    }
+
+    [Fact]
+    public async Task A_job_whose_close_fails_does_not_stop_the_next_job_closing()
+    {
+        var first = await _db.SeedJobAsync();
+        var second = await _db.SeedJobAsync();
+        await RequestWithStatusAsync(first, "R-1", RequestStatus.Completed);
+        await RequestWithStatusAsync(second, "R-1", RequestStatus.Failed);
+        await FailAuditAsync("JOB_COMPLETED", first);
+
+        var error = await Record.ExceptionAsync(() => Engine().CloseJobsAsync(CancellationToken.None));
+
+        Assert.Equal(JobStatus.CompletedWithIssues, (await _db.GetJobAsync(second)).Status);
+        Assert.Equal("JOB_COMPLETED_WITH_ISSUES:FAILED=1", await JobAuditAsync(second));
+        Assert.Equal(JobStatus.Validated, (await _db.GetJobAsync(first)).Status);
+        Assert.Null(error);
     }
 
     [Fact]
@@ -1059,6 +1371,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(TransferStatus.Submitted, rec.Status);
         var adopted = new[] { rec.MimJobId! }.Concat((rec.AdditionalMimJobIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)).Order();
         Assert.Equal(new[] { "J-A", "J-B" }, adopted);
+        Assert.Equal($"Adopted MIM job(s) {rec.MimJobId}, {rec.AdditionalMimJobIds} after an uncertain submission.", await AuditDetailsAsync(t, "RECONCILED"));
     }
 
     [Fact]
@@ -1150,6 +1463,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         var rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Failed, rec.Status);
         Assert.Contains("J-DUP", rec.FailureReason);
+        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
     }
 
     [Fact]

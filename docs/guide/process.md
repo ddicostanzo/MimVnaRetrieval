@@ -215,6 +215,11 @@ For each transfer:
 | Not sent (token missing or unreadable, 401, 403, 429) | Back to `PENDING` without using an attempt, due when the pause ends. **All** submissions (both passes) pause for 5 minutes. |
 | Uncertain (no response, client timeout, 408 or 5xx, `FORWARD_TIME_OUT`, an unexpected reply) | Stays `UNKNOWN`, audit `SUBMIT_UNCERTAIN`. It is never resent immediately; [reconciliation](#reconciliation) settles it. |
 
+For a rejection and for a job ID conflict, the `FAILED` mark is committed before its audit event (`TRANSFER_REJECTED`
+or `MIM_JOB_ID_CONFLICT`) and is never rolled back: MIM has answered, and a transfer left `UNKNOWN` could be submitted
+again. The event is written only when the mark was applied. If writing the event fails, the transfer stays `FAILED`
+and the error is logged.
+
 The pause is held in memory, so restarting the service clears it; a still-broken token is then found again on the
 next submission. The exact mapping of HTTP replies is in [the architecture](architecture.md#how-replies-are-classified).
 
@@ -319,6 +324,12 @@ or `JOB_COMPLETED_WITH_ISSUES` is audited with the request counts. When copies w
 `UNLISTED_COPIES=n`, the number of such copy transfers (a copy shared by several requests counts once). A request
 whose only issue is such a warning stays `COMPLETED`. A `NO_MATCH` alone does not make a job "with issues".
 
+The final status and its audit event are written in one transaction. A stop or error part-way writes neither, the job
+stays active, and the next tick closes it. A failure on one job is logged and does not stop the others closing.
+
+A job with a cancel request is never closed by this pass, even when all its requests are terminal: it waits for
+[pass 1](#cancellation) of the next tick, which makes it `CANCELLED`.
+
 ## Results
 
 Once a job is `COMPLETED`, `COMPLETED_WITH_ISSUES` or `CANCELLED` and its results are not yet written, the result
@@ -374,9 +385,11 @@ adjacent windows of one patient), none of the jobs is adopted, and they all coun
 | Nothing adopted, older than the grace period, no possible match, attempts below `Service:MaxSubmitAttempts` | **Resubmit:** back to `PENDING`, due now, and `RESUBMIT` is audited. |
 | The same, with the attempts used up | `FAILED`: "Submission outcome unknown after n attempts; no matching MIM job found. Check the MIM Assistant service log." Audit `TRANSFER_FAILED`. |
 
-For the last three rows, the status change (`FAILED`, or back to `PENDING`) and its audit event (`TRANSFER_FAILED` or
-`RESUBMIT`) are written in one transaction. A stop or error part-way writes neither, the transfer stays `UNKNOWN`, and
-the next tick decides again.
+For an adoption and for the last three rows, the status change (`SUBMITTED`, `FAILED`, or back to `PENDING`) and its
+audit event (`RECONCILED`, `TRANSFER_FAILED` or `RESUBMIT`) are written in one transaction. A stop or error part-way
+writes neither, the transfer stays `UNKNOWN`, and the next tick decides again. An adoption is audited only when the
+transfer was still `UNKNOWN` under the same claim. The exception is a job ID conflict: its `FAILED` mark is committed
+before `MIM_JOB_ID_CONFLICT` is audited, as for a submission.
 
 Age is measured from `SubmittedAt`. The verification plan for this behaviour is in
 [verification of reconciliation](known-limitations.md#verify-reconciliation).
@@ -411,6 +424,10 @@ the flag:
 - all `PENDING` and `COPYING` requests become `CANCELLED` ("Job cancelled.", followed by the request's existing
   message, including any unlisted-series warnings, composed as for a failed request in pass 7);
 - the job becomes `CANCELLED` immediately and `JOB_CANCELLED` is audited.
+
+These changes and the audit event are written in one transaction. If it fails, nothing changes: the job stays active
+with its cancel request, none of its pending work is submitted or selected meanwhile, pass 8 does not close it, and the
+next tick tries again. A failure on one job is logged and does not stop the others being cancelled.
 
 After that, no pending transfer of the job is submitted, and the job is no longer in the set the engine closes.
 Transfers that are `UNKNOWN` or `SUBMITTED` are **not** touched, because the MIM API has no cancel endpoint: they are
