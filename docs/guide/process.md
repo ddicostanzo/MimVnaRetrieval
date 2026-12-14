@@ -327,6 +327,9 @@ whose only issue is such a warning stays `COMPLETED`. A `NO_MATCH` alone does no
 The final status and its audit event are written in one transaction. A stop or error part-way writes neither, the job
 stays active, and the next tick closes it. A failure on one job is logged and does not stop the others closing.
 
+A job with a cancel request is never closed by this pass, even when all its requests are terminal: it waits for
+[pass 1](#cancellation) of the next tick, which makes it `CANCELLED`.
+
 ## Results
 
 Once a job is `COMPLETED`, `COMPLETED_WITH_ISSUES` or `CANCELLED` and its results are not yet written, the result
@@ -423,8 +426,8 @@ the flag:
 - the job becomes `CANCELLED` immediately and `JOB_CANCELLED` is audited.
 
 These changes and the audit event are written in one transaction. If it fails, nothing changes: the job stays active
-with its cancel request, none of its pending work is submitted or selected meanwhile, and the next tick tries again. A
-failure on one job is logged and does not stop the others being cancelled.
+with its cancel request, none of its pending work is submitted or selected meanwhile, pass 8 does not close it, and the
+next tick tries again. A failure on one job is logged and does not stop the others being cancelled.
 
 After that, no pending transfer of the job is submitted, and the job is no longer in the set the engine closes.
 Transfers that are `UNKNOWN` or `SUBMITTED` are **not** touched, because the MIM API has no cancel endpoint: they are

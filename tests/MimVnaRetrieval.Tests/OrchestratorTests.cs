@@ -733,6 +733,29 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Null(error);
     }
 
+    [Fact]
+    public async Task A_job_whose_cancellation_failed_is_not_closed_as_completed_and_is_cancelled_on_the_next_pass()
+    {
+        // Every request is already terminal, so without the cancel request the close pass would complete the job.
+        var job = await _db.SeedJobAsync(cancelRequested: true);
+        await RequestWithStatusAsync(job, "R-1", RequestStatus.Completed);
+        await FailAuditAsync("JOB_CANCELLED");
+        var engine = Engine();
+
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Validated, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal("", await JobAuditAsync(job));
+
+        await AllowAuditAsync();
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(job)).Status);
+        Assert.Equal("JOB_CANCELLED:" + CancelledDetail, await JobAuditAsync(job));
+    }
+
     // JOB_COMPLETED and JOB_COMPLETED_WITH_ISSUES: the close and its audit event are written together, one job at a time.
 
     [Fact]

@@ -733,6 +733,7 @@ public sealed class Orchestrator : BackgroundService
     /// or when any copy finished with an unlisted-series warning; the audit detail then ends with UNLISTED_COPIES=n.
     /// The final status and its audit event (JOB_ plus the status) are written in one transaction, so a failure part-way
     /// leaves the job active for the next tick. An unexpected error on one job is logged and the loop moves to the next.
+    /// A job with a cancel request is not closed here: pass 1 of the next tick cancels it.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task CloseJobsAsync(CancellationToken ct)
@@ -746,6 +747,8 @@ public sealed class Orchestrator : BackgroundService
 
     private async Task CloseJobAsync(JobRecord job, CancellationToken ct)
     {
+        // A job still waiting for its cancellation (requested mid-tick, or pass 1 failed) is left for pass 1 of the next tick.
+        if (job.CancelRequested) return;
         if (await _repo.CountOpenRequestsAsync(job.JobId, ct) > 0) return;
         if (await _repo.CountActiveTransfersForJobAsync(job.JobId, ct) > 0) return;
 
