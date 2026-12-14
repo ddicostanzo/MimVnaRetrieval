@@ -217,8 +217,9 @@ For each transfer:
 
 For a rejection and for a job ID conflict, the `FAILED` mark is committed before its audit event (`TRANSFER_REJECTED`
 or `MIM_JOB_ID_CONFLICT`) and is never rolled back: MIM has answered, and a transfer left `UNKNOWN` could be submitted
-again. The event is written only when the mark was applied. If writing the event fails, the transfer stays `FAILED`
-and the error is logged.
+again. The event is written only when the mark was applied. When it was not (another writer settled or claimed the
+transfer in the meantime), nothing is written and the service log has a warning. If writing the event fails, the
+transfer stays `FAILED` and the error is logged.
 
 The pause is held in memory, so restarting the service clears it; a still-broken token is then found again on the
 next submission. The exact mapping of HTTP replies is in [the architecture](architecture.md#how-replies-are-classified).

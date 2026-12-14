@@ -531,9 +531,12 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
 
         var rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Failed, rec.Status);
-        Assert.StartsWith("BAD_FILTER: ", rec.FailureReason);
-        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_REJECTED"));
+        var audit = await AuditDetailsAsync(t, "TRANSFER_REJECTED");
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Failed, rec.Status),
+            () => Assert.StartsWith("BAD_FILTER: ", rec.FailureReason),
+            () => Assert.Equal(rec.FailureReason, audit),
+            () => Assert.Empty(Warnings));   // the refusal warning is for a mark that was not written
     }
 
     [Fact]
@@ -563,7 +566,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_rejection_whose_mark_is_refused_writes_no_audit_event()
+    public async Task A_rejection_whose_mark_is_refused_is_logged_as_a_warning_and_writes_no_audit_event()
     {
         var job = await _db.SeedJobAsync();
         var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
@@ -576,9 +579,12 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
 
         var rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Unknown, rec.Status);
-        Assert.Null(rec.FailureReason);
-        Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_REJECTED"));
+        var audit = await AuditDetailsAsync(t, "TRANSFER_REJECTED");
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+            () => Assert.Null(rec.FailureReason),
+            () => Assert.Equal("", audit),
+            () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; MIM's rejection (BAD_FILTER) was not recorded on it." }, Warnings));
     }
 
     [Fact]

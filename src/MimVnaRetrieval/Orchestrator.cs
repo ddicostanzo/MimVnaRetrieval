@@ -612,7 +612,9 @@ public sealed class Orchestrator : BackgroundService
 
                 case TransferOutcome.Rejected:
                     // MIM has answered, so the FAILED mark commits first and the audit event follows it (never one transaction).
-                    await _repo.FailRejectedTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, $"{result.ErrorCode}: {result.Message}", ct);
+                    if (!await _repo.FailRejectedTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, $"{result.ErrorCode}: {result.Message}", ct))
+                        _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; MIM's rejection ({Code}) was not recorded on it.",
+                            t.JobId, t.TransferId, result.ErrorCode);
                     break;
 
                 default: // Uncertain: row stays UNKNOWN and is reconciled; never resent immediately.
