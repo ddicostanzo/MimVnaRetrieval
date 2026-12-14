@@ -525,6 +525,8 @@ public sealed class Orchestrator : BackgroundService
     /// is put back without using an attempt and both submit passes pause for 5 minutes. Does nothing while paused.
     /// The FAILED mark of a rejection or of a job ID conflict commits before its audit event (TRANSFER_REJECTED,
     /// MIM_JOB_ID_CONFLICT) and is never rolled back: MIM has answered, and a transfer left UNKNOWN could be submitted again.
+    /// The updates after the POST are guarded by the claim. When MIM accepted, rejected or answered NO_SERIES and the update
+    /// is refused (the row passed to another claim), nothing changes and a warning names the MIM job ID or error code.
     /// </summary>
     /// <param name="kind">The transfer kind to submit: "RETRIEVE" (VNA to staging) or "COPY" (staging list to destination).</param>
     /// <param name="globalLimit">Most transfers of this kind allowed to be active at once (MaxConcurrentRetrievals or MaxConcurrentCopies).</param>
@@ -597,17 +599,24 @@ public sealed class Orchestrator : BackgroundService
                     break;
 
                 case TransferOutcome.NoSeries when kind == "RETRIEVE":
-                    await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.NoSeries, null, 0, result.Message, ct);
+                    if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.NoSeries, null, 0, result.Message, ct))
+                        _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; MIM's answer ({Code}) was not recorded on it.",
+                            t.JobId, t.TransferId, result.ErrorCode);
                     break;
 
                 case TransferOutcome.NoSeries:
                     // The staging list may still be indexing series that just arrived from the VNA.
                     if (attempt < _opt.MaxSubmitAttempts)
-                        await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now.AddMinutes(_opt.CopyNoSeriesRetryMinutes),
-                            "Series not yet found in the staging list; retrying.", ct);
-                    else
-                        await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, 0,
-                            "Selected series were not found in the staging list.", ct);
+                    {
+                        if (!await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now.AddMinutes(_opt.CopyNoSeriesRetryMinutes),
+                                "Series not yet found in the staging list; retrying.", ct))
+                            _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; the retry after MIM's answer ({Code}) was not scheduled.",
+                                t.JobId, t.TransferId, result.ErrorCode);
+                    }
+                    else if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, 0,
+                                 "Selected series were not found in the staging list.", ct))
+                        _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; MIM's answer ({Code}) on its last attempt was not recorded on it.",
+                            t.JobId, t.TransferId, result.ErrorCode);
                     break;
 
                 case TransferOutcome.Rejected:
