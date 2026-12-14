@@ -145,8 +145,11 @@ public sealed class Orchestrator : BackgroundService
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
         {
             var why = $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM.";
-            await _repo.FailConflictingTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, why, ct);
-            _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
+            if (await _repo.FailConflictingTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, why, ct))
+                _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
+            else
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the conflict on MIM job {MimJobId} was not recorded on it.",
+                    t.JobId, t.TransferId, jobIds[0]);
             return SubmitMark.Conflict;
         }
     }

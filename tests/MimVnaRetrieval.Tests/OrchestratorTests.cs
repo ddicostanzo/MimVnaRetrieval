@@ -502,6 +502,10 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(1, cmd.ExecuteNonQuery());
     }
 
+    /// <summary>Makes a transfer's submission 15 minutes old: past the reconciliation grace period, so a row still UNKNOWN would be resubmitted.</summary>
+    private Task AgeSubmissionAsync(long t) =>
+        _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -15, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
+
     /// <summary>A job's own audit events (no transfer) as "TYPE:detail", in order, joined by '|'; empty for none.</summary>
     private Task<string> JobAuditAsync(long job) => _db.ScalarAsync<string>(
         @"SELECT COALESCE(STRING_AGG(EventType + ':' + Detail, '|') WITHIN GROUP (ORDER BY AuditEventId), '') FROM mvr.AuditEvent
@@ -542,11 +546,12 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Contains("injected failure", error?.Message); // the pass reports the failed audit; it does not hide it
 
         await AllowAuditAsync();
+        await AgeSubmissionAsync(t);
         await engine.ReconcileUnknownAsync(CancellationToken.None);
         await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
 
-        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
         Assert.Equal(1, _mim.PostCount);
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
     }
 
     [Fact]
@@ -587,11 +592,37 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Contains("injected failure", error?.Message);
 
         await AllowAuditAsync();
+        await AgeSubmissionAsync(t);
         await engine.ReconcileUnknownAsync(CancellationToken.None);
         await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
 
-        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
         Assert.Equal(1, _mim.PostCount);
+        Assert.Equal(TransferStatus.Failed, (await _db.GetTransferAsync(t)).Status);
+    }
+
+    [Fact]
+    public async Task An_adoption_of_a_job_id_another_transfer_tracks_writes_nothing_and_the_transfer_can_then_be_failed()
+    {
+        var job = await _db.SeedJobAsync();
+        await SubmittedTransferAsync(job, "J-DUP");
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Unknown);
+        var repo = _db.CreateRepository();
+
+        var conflict = await Assert.ThrowsAsync<Microsoft.Data.SqlClient.SqlException>(() =>
+            repo.MarkReconciledWithAuditAsync(job, t, null, "J-DUP", null, "synthetic adoption", CancellationToken.None));
+
+        Assert.Contains(conflict.Number, new[] { 2601, 2627 }); // what the engine turns into MIM_JOB_ID_CONFLICT
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.Null(rec.MimJobId);
+        Assert.Equal("", await AuditDetailsAsync(t, "RECONCILED"));
+
+        Assert.True(await repo.FailConflictingTransferThenAuditAsync(job, t, null, "synthetic conflict", CancellationToken.None));
+
+        rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(TransferStatus.Failed, rec.Status);
+        Assert.Equal("synthetic conflict", rec.FailureReason);
+        Assert.Equal("synthetic conflict", await AuditDetailsAsync(t, "MIM_JOB_ID_CONFLICT"));
     }
 
     [Fact]
