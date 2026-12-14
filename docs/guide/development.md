@@ -65,8 +65,8 @@ powershell.exe -NoProfile -Command "Invoke-Pester -Path tests/deploy"
 - **CI.** The workflow `.github/workflows/ci.yml` runs both commands above on a GitHub Windows runner for every pull
   request and every push to `main`. The runner image supplies the .NET 10 SDK, LocalDB and Pester 3.4, so the workflow
   installs nothing. It imports Pester 3 by version, because the image also has Pester 5, and it fails the run when a
-  deploy test fails. Still run both commands locally before merging a change, and give the pass counts in the pull
-  request.
+  deploy test fails. Its `Build and test` check is required on `main`, so a pull request cannot be merged until it is
+  green. Still run both commands locally before merging a change, and give the pass counts in the pull request.
 - **Conventions.** Pure logic (parsing, planning, selection) has no I/O and is tested directly. State changes in
   `Repository` are compare-and-swap updates and have tests against LocalDB. Tests and examples use only made-up data: MRNs
   that start with `SYNTH`, and UIDs under the reserved root `1.2.3.4.5.`.

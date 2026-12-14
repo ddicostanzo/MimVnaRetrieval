@@ -108,6 +108,13 @@ VALUES (@jobId, @kind, @status, '{}');", new { jobId, kind, status });
         return await cn.QuerySingleAsync<T>(sql, param);
     }
 
+    /// <summary>Runs a query against the test database and maps every row (e.g. to a tuple), in the order the query gives.</summary>
+    public async Task<List<T>> RowsAsync<T>(string sql, object? param = null)
+    {
+        await using var cn = new SqlConnection(ConnectionString);
+        return (await cn.QueryAsync<T>(sql, param)).ToList();
+    }
+
     public async Task<TransferRecord> GetTransferRecordAsync(long transferId)
     {
         await using var cn = new SqlConnection(ConnectionString);
