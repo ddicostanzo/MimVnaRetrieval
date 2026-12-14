@@ -245,8 +245,9 @@ public sealed class IntakeInboxScanTests : IAsyncLifetime
             var error = Record.Exception(() => Scan(10));
 
             Assert.Null(error);   // the scan carries on to the files after this one
-            Assert.Equal(new[] { "request.mimjob" }, Inbox);
-            Assert.Empty(Processing);
+            Assert.Multiple(
+                () => Assert.Equal(new[] { "request.mimjob" }, Inbox),
+                () => Assert.Empty(Processing));
             Assert.Equal(new[] { "No permission to move request.mimjob; check the service account's access to Inbox." },
                 _h.Log.At(LogLevel.Warning));
         }
@@ -257,8 +258,9 @@ public sealed class IntakeInboxScanTests : IAsyncLifetime
         }
 
         Scan(11);   // no new wait: the file never changed
-        Assert.Empty(Inbox);
-        Assert.Single(Processing);
+        Assert.Multiple(
+            () => Assert.Empty(Inbox),
+            () => Assert.Single(Processing));
     }
 
     [Fact]
@@ -552,10 +554,12 @@ public sealed class IntakeIngestTests : IAsyncLifetime
             // need two scans to move the file, so a shorter wait could not show it.
             await Task.Delay(TimeSpan.FromSeconds(4));
 
-            Assert.Equal(new[] { refused }, _h.GuardLog.At(LogLevel.Error));   // refused every cycle, logged once
-            Assert.Equal(new[] { "request.mimjob" }, _h.Names(_h.Opt.InboxPath));
-            Assert.Empty(_h.Names(_h.Opt.ProcessingPath));
-            Assert.Equal(0, await JobCountAsync());
+            var jobsWhileIdle = await JobCountAsync();
+            Assert.Multiple(
+                () => Assert.Equal(new[] { refused }, _h.GuardLog.At(LogLevel.Error)),   // refused every cycle, logged once
+                () => Assert.Equal(new[] { "request.mimjob" }, _h.Names(_h.Opt.InboxPath)),
+                () => Assert.Empty(_h.Names(_h.Opt.ProcessingPath)),
+                () => Assert.Equal(0, jobsWhileIdle));
 
             await other.DisposeAsync();   // the other instance stops
             deadline = DateTime.UtcNow.AddSeconds(30);
