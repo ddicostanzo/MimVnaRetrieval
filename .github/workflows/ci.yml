@@ -1,0 +1,54 @@
+name: CI
+
+# Runs the two test commands from docs/guide/development.md on a Windows runner.
+# The runner image supplies the .NET 10 SDK, SQL Server LocalDB and Pester 3.4, so nothing is installed here.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Show the .NET SDK
+        run: dotnet --version
+
+      # The SQL-backed tests connect to (localdb)\MSSQLLocalDB. Starting it here gives a readable error if the image
+      # ever drops LocalDB, and keeps the first test from timing out on a cold instance.
+      - name: Start LocalDB
+        run: |
+          sqllocaldb start MSSQLLocalDB
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sqllocaldb info MSSQLLocalDB
+
+      - name: Build
+        run: dotnet build MimVnaRetrieval.sln
+
+      - name: Test
+        run: dotnet test MimVnaRetrieval.sln --no-build
+
+      # The deploy tests are Pester 3 tests and need Windows PowerShell 5.1. The image also has Pester 5, which
+      # would load first, so Pester 3 is imported by version. Invoke-Pester does not set an exit code on its own,
+      # so the step fails on a failed test, and on a run that found no tests.
+      - name: Deploy tests (Pester 3, Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Import-Module Pester -MaximumVersion 3.99.99 -ErrorAction Stop
+          Write-Host "Pester $((Get-Module Pester).Version) on PowerShell $($PSVersionTable.PSVersion)"
+          $result = Invoke-Pester -Path tests/deploy -PassThru
+          if ($result.FailedCount -gt 0) { Write-Host "Failed: $($result.FailedCount)"; exit 1 }
+          if ($result.TotalCount -eq 0) { Write-Host 'No tests ran.'; exit 1 }

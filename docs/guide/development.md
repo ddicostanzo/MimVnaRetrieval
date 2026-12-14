@@ -62,8 +62,11 @@ powershell.exe -NoProfile -Command "Invoke-Pester -Path tests/deploy"
 - **Filters.** Run part of the suite with `dotnet test MimVnaRetrieval.sln --filter <name>`. To check XML comments in one
   source file only, set `XMLDOC_SLICE` to the file names (for example `XMLDOC_SLICE=Mim.cs,Repository.cs`) and filter on
   `XmlDocSlice`.
-- **No CI.** The repository has no CI workflows. Run both commands above locally before merging a change, and give the
-  pass counts in the pull request.
+- **CI.** The workflow `.github/workflows/ci.yml` runs both commands above on a GitHub Windows runner for every pull
+  request and every push to `main`. The runner image supplies the .NET 10 SDK, LocalDB and Pester 3.4, so the workflow
+  installs nothing. It imports Pester 3 by version, because the image also has Pester 5, and it fails the run when a
+  deploy test fails. Still run both commands locally before merging a change, and give the pass counts in the pull
+  request.
 - **Conventions.** Pure logic (parsing, planning, selection) has no I/O and is tested directly. State changes in
   `Repository` are compare-and-swap updates and have tests against LocalDB. Tests and examples use only made-up data: MRNs
   that start with `SYNTH`, and UIDs under the reserved root `1.2.3.4.5.`.

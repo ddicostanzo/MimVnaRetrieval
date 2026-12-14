@@ -45,6 +45,30 @@ Describe 'Set-MimDataRootPaths' {
 
         { Set-MimDataRootPaths -SettingsPath $settings -DataRoot 'D:\MVR' } | Should Throw
     }
+
+    It 'writes the paths when the DataRoot drive does not exist on this machine' {
+        $letter = [char[]](70..90) | Where-Object { -not (Test-Path ($_ + ':\')) } | Select-Object -First 1
+        $letter | Should Not BeNullOrEmpty
+        $settings = Join-Path $TestDrive 'nodrive.json'
+        Copy-Item $source $settings
+
+        Set-MimDataRootPaths -SettingsPath $settings -DataRoot ($letter + ':\Data Root\MVR\') -ErrorAction SilentlyContinue | Out-Null
+
+        $after = Get-Content $settings -Raw | ConvertFrom-Json
+        $after.Service.InboxPath | Should Be ($letter + ':\Data Root\MVR\Inbox')
+        $after.MimApi.TokenFile  | Should Be ($letter + ':\Data Root\MVR\Secrets\mim-assistant-token.bin')
+    }
+
+    It 'writes backslash paths for a DataRoot given with forward slashes or as a bare drive' {
+        $settings = Join-Path $TestDrive 'shapes.json'
+        Copy-Item $source $settings
+
+        Set-MimDataRootPaths -SettingsPath $settings -DataRoot 'C:/Data Root/MVR/' | Out-Null
+        (Get-Content $settings -Raw | ConvertFrom-Json).Service.InboxPath | Should Be 'C:\Data Root\MVR\Inbox'
+
+        Set-MimDataRootPaths -SettingsPath $settings -DataRoot 'C:' | Out-Null
+        (Get-Content $settings -Raw | ConvertFrom-Json).Service.InboxPath | Should Be 'C:\Inbox'
+    }
 }
 
 Describe 'Invoke-Native' {

@@ -5,9 +5,12 @@ agent needs to land a change.
 
 ## Landing
 
-- **No CI.** The repository has no GitHub Actions workflows, so a PR shows no checks, and that is expected for every
-  PR. Before merging, run the test commands from [Development](docs/guide/development.md#test) locally on the PR's
-  head (the SQL-backed tests need LocalDB), and record the pass counts in the PR description.
+- **Tracker.** Issues and pull requests live in this repository on GitHub. File new work as an issue there.
+- **CI.** The `CI` workflow (`.github/workflows/ci.yml`) runs the test commands from
+  [Development](docs/guide/development.md#test) on a Windows runner for every PR and every push to `main`. Merge only
+  when its check is green. GitHub does not enforce this: the check is not a required status.
+- **Local run.** Before merging, also run the test commands locally on the PR's head (the SQL-backed tests need
+  LocalDB), and record the pass counts in the PR description.
 - **Merge.** Squash-merge into `main` and delete the branch.
 - **Owner review.** Changes to parsing, study selection or matching code under `src/` need the owner's review before
   they are merged.
