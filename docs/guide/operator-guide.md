@@ -350,6 +350,7 @@ Event log messages worth alerting on:
 | `Could not ingest ... (transient, ... consecutive failures)` | Warning | SQL, disk or MIM trouble. Logged on the 1st, 2nd, 4th, 8th ... consecutive failure of the same file. |
 | `outcome uncertain ... will reconcile` | Warning | A POST got no clear answer; see [reconciliation](process.md#reconciliation). |
 | `Job ... cancelled.` | Warning | A cancel was applied. |
+| `Job ... was no longer active` | Warning | A close or a cancellation was not written because the job changed after the pass read it: a cancel request arrived (it is applied on the next pass), or something else had already ended the job. Nothing was changed. If it repeats, look for a second instance or manual changes to `mvr.Job`. |
 
 ### One engine per database
 

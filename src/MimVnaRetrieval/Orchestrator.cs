@@ -161,8 +161,9 @@ public sealed class Orchestrator : BackgroundService
     /// <summary>
     /// Pass 1: cancels the pending work of every VALIDATED or RUNNING job with a cancel request. The job's PENDING transfers
     /// and its PENDING and COPYING requests become CANCELLED, the job becomes CANCELLED and JOB_CANCELLED is audited, all in
-    /// one transaction, so a failure part-way leaves the job active with its cancel request for the next tick. An unexpected
-    /// error on one job is logged and the loop moves to the next.
+    /// one transaction, so a failure part-way leaves the job active with its cancel request for the next tick. A job that is
+    /// no longer VALIDATED or RUNNING when the change is written (another writer ended it after this pass read it) is left
+    /// as it is. An unexpected error on one job is logged and the loop moves to the next.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task ApplyCancellationsAsync(CancellationToken ct)
@@ -172,8 +173,10 @@ public sealed class Orchestrator : BackgroundService
             if (!job.CancelRequested) continue;
             await IsolateAsync($"Cancelling job {job.JobId}", async () =>
             {
-                await _repo.CancelJobWorkAsync(job.JobId, ct);
-                _log.LogWarning("Job {JobId} cancelled.", job.JobId);
+                if (await _repo.CancelJobWorkAsync(job.JobId, ct))
+                    _log.LogWarning("Job {JobId} cancelled.", job.JobId);
+                else
+                    _log.LogWarning("Job {JobId} was no longer active when its cancellation was applied; nothing was changed.", job.JobId);
             }, ct);
         }
     }
@@ -733,7 +736,9 @@ public sealed class Orchestrator : BackgroundService
     /// or when any copy finished with an unlisted-series warning; the audit detail then ends with UNLISTED_COPIES=n.
     /// The final status and its audit event (JOB_ plus the status) are written in one transaction, so a failure part-way
     /// leaves the job active for the next tick. An unexpected error on one job is logged and the loop moves to the next.
-    /// A job with a cancel request is not closed here: pass 1 of the next tick cancels it.
+    /// A job with a cancel request is not closed here: pass 1 of the next tick cancels it. The database applies the same
+    /// rule when the close is written, so a cancel request that arrives after this pass read the job still wins, and a job
+    /// that is no longer VALIDATED or RUNNING is left as it is.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task CloseJobsAsync(CancellationToken ct)
@@ -758,7 +763,10 @@ public sealed class Orchestrator : BackgroundService
         var status = issues ? JobStatus.CompletedWithIssues : JobStatus.Completed;
         var detail = string.Join(", ", counts.Select(kv => $"{kv.Key}={kv.Value}"));
         if (warnedCopies > 0) detail += (detail.Length > 0 ? ", " : "") + $"UNLISTED_COPIES={warnedCopies}";
-        await _repo.CompleteJobAsync(job.JobId, status, "JOB_" + status, detail, ct);
-        _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
+        if (await _repo.CompleteJobAsync(job.JobId, status, "JOB_" + status, detail, ct))
+            _log.LogInformation("Job {JobId} '{JobName}' {Status}.", job.JobId, job.JobName, status);
+        else
+            _log.LogWarning("Job {JobId} was no longer active, or got a cancel request, while it was being closed; it was not closed as {Status}.",
+                job.JobId, status);
     }
 }

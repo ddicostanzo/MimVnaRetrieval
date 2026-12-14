@@ -328,7 +328,10 @@ The final status and its audit event are written in one transaction. A stop or e
 stays active, and the next tick closes it. A failure on one job is logged and does not stop the others closing.
 
 A job with a cancel request is never closed by this pass, even when all its requests are terminal: it waits for
-[pass 1](#cancellation) of the next tick, which makes it `CANCELLED`.
+[pass 1](#cancellation) of the next tick, which makes it `CANCELLED`. The rule is applied again in the database when
+the close is written: the update only changes a job that is still `VALIDATED` or `RUNNING` and has no cancel request.
+So a `cancel` that arrives while the pass is running still wins, and a job that something else has already ended keeps
+its status. In both cases nothing is written, no event is audited, and the service log has a warning.
 
 ## Results
 
@@ -428,6 +431,10 @@ the flag:
 These changes and the audit event are written in one transaction. If it fails, nothing changes: the job stays active
 with its cancel request, none of its pending work is submitted or selected meanwhile, pass 8 does not close it, and the
 next tick tries again. A failure on one job is logged and does not stop the others being cancelled.
+
+The cancellation only applies to a job that is still `VALIDATED` or `RUNNING` when it is written. If something else
+has ended the job since the pass read it, nothing changes: the job keeps its status, its transfers and requests are
+not touched, no `JOB_CANCELLED` is audited, and the service log has a warning.
 
 After that, no pending transfer of the job is submitted, and the job is no longer in the set the engine closes.
 Transfers that are `UNKNOWN` or `SUBMITTED` are **not** touched, because the MIM API has no cancel endpoint: they are

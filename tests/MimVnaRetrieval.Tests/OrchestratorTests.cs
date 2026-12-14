@@ -799,6 +799,68 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Null(error);
     }
 
+    // Job status guards: a close or a cancellation decided on a stale job record does not overwrite what the row has become.
+    // A pass reads its list of jobs once, so the test changes the second job (with a trigger) while the first is written.
+
+    [Fact]
+    public async Task A_cancel_request_that_arrives_while_jobs_are_closing_wins_over_the_close()
+    {
+        var first = await _db.SeedJobAsync();
+        var second = await _db.SeedJobAsync();
+        await RequestWithStatusAsync(first, "R-1", RequestStatus.Completed);
+        await RequestWithStatusAsync(second, "R-1", RequestStatus.Completed);
+        // NOCOUNT: the trigger's own update must not add to the row count the repository checks.
+        await _db.ExecAsync($@"CREATE TRIGGER mvr.TestCancelDuringClose ON mvr.Job AFTER UPDATE AS
+            SET NOCOUNT ON;
+            IF EXISTS (SELECT 1 FROM inserted WHERE JobId = {first} AND Status = 'COMPLETED')
+                UPDATE mvr.Job SET CancelRequested = 1 WHERE JobId = {second} AND CancelRequested = 0;");
+        var engine = Engine();
+
+        await engine.CloseJobsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Completed, (await _db.GetJobAsync(first)).Status);
+        var rec = await _db.GetJobAsync(second);
+        var audit = await JobAuditAsync(second);
+        Assert.Multiple(
+            () => Assert.True(rec.CancelRequested),
+            () => Assert.Equal(JobStatus.Validated, rec.Status),
+            () => Assert.Null(rec.CompletedAt),
+            () => Assert.Equal("", audit));
+
+        await engine.ApplyCancellationsAsync(CancellationToken.None);
+
+        rec = await _db.GetJobAsync(second);
+        audit = await JobAuditAsync(second);
+        Assert.Multiple(
+            () => Assert.Equal(JobStatus.Cancelled, rec.Status),
+            () => Assert.Equal("JOB_CANCELLED:" + CancelledDetail, audit));
+    }
+
+    [Fact]
+    public async Task A_job_closed_by_another_writer_while_jobs_are_being_cancelled_is_not_cancelled()
+    {
+        var first = await _db.SeedJobAsync(cancelRequested: true);
+        var second = await _db.SeedJobAsync(cancelRequested: true);
+        var t = await _db.SeedTransferAsync(second, TransferStatus.Pending);
+        var closedAt = new DateTimeOffset(2026, 1, 5, 12, 0, 0, TimeSpan.Zero);
+        await _db.ExecAsync($@"CREATE TRIGGER mvr.TestCloseDuringCancel ON mvr.Job AFTER UPDATE AS
+            SET NOCOUNT ON;
+            IF EXISTS (SELECT 1 FROM inserted WHERE JobId = {first} AND Status = 'CANCELLED')
+                UPDATE mvr.Job SET Status = 'COMPLETED', CompletedAt = '2026-01-05T12:00:00+00:00' WHERE JobId = {second} AND Status = 'VALIDATED';");
+
+        await Engine().ApplyCancellationsAsync(CancellationToken.None);
+
+        Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(first)).Status);
+        var rec = await _db.GetJobAsync(second);
+        var transferStatus = (await _db.GetTransferAsync(t)).Status;
+        var audit = await JobAuditAsync(second);
+        Assert.Multiple(
+            () => Assert.Equal(JobStatus.Completed, rec.Status),
+            () => Assert.Equal(closedAt, rec.CompletedAt),
+            () => Assert.Equal(TransferStatus.Pending, transferStatus),
+            () => Assert.Equal("", audit));
+    }
+
     [Fact]
     public async Task A_failed_request_keeps_the_warning_from_its_finished_copy()
     {
