@@ -587,6 +587,129 @@ public sealed class OrchestratorTests : IAsyncLifetime
             () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; MIM's rejection (BAD_FILTER) was not recorded on it." }, Warnings));
     }
 
+    // Issue #37: the three NO_SERIES outcomes of the submit pass, applied and refused ---------------------------------
+
+    private const string NoSeriesBody = "{\"machineParsableError\":\"NO_SERIES\",\"userFriendlyMessage\":\"synthetic\"}";
+    private const string CopyRetryReason = "Series not yet found in the staging list; retrying.";
+    private const string CopyNotFoundReason = "Selected series were not found in the staging list.";
+
+    /// <summary>Seeds a PENDING COPY transfer that has already used <paramref name="attempts"/> submissions.</summary>
+    private async Task<long> PendingCopyAsync(long job, int attempts)
+    {
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending, "COPY");
+        await _db.ExecAsync("UPDATE mvr.Transfer SET Attempts = @attempts WHERE TransferId = @t", new { attempts, t });
+        return t;
+    }
+
+    [Fact]
+    public async Task A_retrieval_answered_no_series_ends_no_series_without_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () => (HttpStatusCode.BadRequest, NoSeriesBody);
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.NoSeries, rec.Status),
+            () => Assert.Empty(Warnings));   // the refusal warning is for a mark that was not written
+    }
+
+    [Fact]
+    public async Task A_retrieval_no_series_mark_that_is_refused_is_logged_as_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () =>
+        {
+            TakeClaim(t); // while the POST is in flight, the row passes to another claim
+            return (HttpStatusCode.BadRequest, NoSeriesBody);
+        };
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+            () => Assert.Null(rec.FailureReason),
+            () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; MIM's answer (NO_SERIES) was not recorded on it." }, Warnings));
+    }
+
+    [Fact]
+    public async Task A_copy_answered_no_series_before_its_last_attempt_is_requeued_without_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await PendingCopyAsync(job, attempts: 0);
+        _mim.Post = () => (HttpStatusCode.BadRequest, NoSeriesBody);
+
+        await Engine().SubmitPendingAsync("COPY", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Pending, rec.Status),
+            () => Assert.Equal(1, rec.Attempts),
+            () => Assert.True(rec.NextAttemptAt > DateTimeOffset.Now, $"NextAttemptAt {rec.NextAttemptAt} is not in the future"),
+            () => Assert.Equal(CopyRetryReason, rec.FailureReason),
+            () => Assert.Empty(Warnings));
+    }
+
+    [Fact]
+    public async Task A_copy_requeue_that_is_refused_is_logged_as_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await PendingCopyAsync(job, attempts: 0);
+        _mim.Post = () =>
+        {
+            TakeClaim(t);
+            return (HttpStatusCode.BadRequest, NoSeriesBody);
+        };
+
+        await Engine().SubmitPendingAsync("COPY", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+            () => Assert.Null(rec.FailureReason),
+            () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; the retry after MIM's answer (NO_SERIES) was not scheduled." }, Warnings));
+    }
+
+    [Fact]
+    public async Task A_copy_answered_no_series_on_its_last_attempt_fails_without_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await PendingCopyAsync(job, attempts: 2); // MaxSubmitAttempts is 3 by default
+        _mim.Post = () => (HttpStatusCode.BadRequest, NoSeriesBody);
+
+        await Engine().SubmitPendingAsync("COPY", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Failed, rec.Status),
+            () => Assert.Equal(CopyNotFoundReason, rec.FailureReason),
+            () => Assert.Empty(Warnings));
+    }
+
+    [Fact]
+    public async Task A_copy_failed_mark_on_its_last_attempt_that_is_refused_is_logged_as_a_warning()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await PendingCopyAsync(job, attempts: 2);
+        _mim.Post = () =>
+        {
+            TakeClaim(t);
+            return (HttpStatusCode.BadRequest, NoSeriesBody);
+        };
+
+        await Engine().SubmitPendingAsync("COPY", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+            () => Assert.Null(rec.FailureReason),
+            () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; MIM's answer (NO_SERIES) on its last attempt was not recorded on it." }, Warnings));
+    }
+
     [Fact]
     public async Task A_failed_audit_leaves_a_transfer_with_a_job_id_conflict_failed_and_it_is_not_sent_again()
     {
