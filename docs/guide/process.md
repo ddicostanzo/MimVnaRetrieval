@@ -251,6 +251,12 @@ in one transaction. A stop or error part-way writes neither, the transfer stays 
 again. If the audit event cannot be written at all, the transfer therefore stays `SUBMITTED`, even past the stall
 limit, until the cause is fixed.
 
+Each `FINISHED` or `FAILED` mark above applies only while the transfer still holds the claim the pass read with it.
+When a mark is refused for that reason (another writer settled or claimed the transfer in the meantime), the transfer
+row and its audit trail are left as the other writer left them. The service log has a warning that names the mark and
+its cause, except for a copy that would have finished with a warning, whose refusal is not logged. The series of a
+finished retrieval are stored before its mark, so they stay stored when the mark is refused.
+
 The stall limit is `Service:RetrievalStallMinutes` for a retrieval and `Service:CopyStallMinutes` for a copy,
 measured from `SubmittedAt`. In testing a 33-series brain MR window took about 8.5 minutes.
 

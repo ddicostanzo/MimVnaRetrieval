@@ -190,8 +190,11 @@ public sealed class Orchestrator : BackgroundService
     /// FAILED, with a note to verify in MIM. A job history MIM no longer has also FAILS, but only once past the stall limit.
     /// Otherwise only the checked time is updated. A FAILED status that carries an audit event (TRANSFER_FAILED,
     /// TRANSFER_STALLED) is written with that event in one transaction, so a failure part-way leaves the transfer SUBMITTED.
-    /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is logged
-    /// and the loop moves to the next.
+    /// Each FINISHED or FAILED mark applies only under the claim the pass read; a refused one (another writer settled or
+    /// claimed the row) leaves the row and the audit trail unchanged and logs a warning, apart from a warned copy's
+    /// (FinishCopyAsync). A retrieval's series are stored before its mark and stay stored if the mark is refused.
+    /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is
+    /// logged and the loop moves to the next.
     /// </summary>
     /// <param name="ct">Cancels the database and MIM calls.</param>
     internal async Task PollSubmittedAsync(CancellationToken ct)
@@ -228,8 +231,9 @@ public sealed class Orchestrator : BackgroundService
 
         if (missing)
         {
-            if (age > stall)
-                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, "MIM job history not found.", ct);
+            if (age > stall && !await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, "MIM job history not found.", ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for its missing MIM job history was not recorded on it.",
+                    t.JobId, t.TransferId);
             return;
         }
 
@@ -239,7 +243,9 @@ public sealed class Orchestrator : BackgroundService
             if (t.Kind == "RETRIEVE")
             {
                 await _repo.SaveRetrievedSeriesAsync(t.TransferId, series.Select(ToSeriesRecord).Where(s => s.SeriesInstanceUid.Length > 0), ct);
-                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+                if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct))
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark was not recorded on it, though the series MIM listed were stored.",
+                        t.JobId, t.TransferId);
             }
             else
             {
@@ -252,8 +258,10 @@ public sealed class Orchestrator : BackgroundService
         {
             var reason = string.Join(" | ", histories.Where(h => MimFailed.Contains(h.Status ?? ""))
                 .Select(h => $"{h.Status}: {h.FailureReason}"));
-            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()),
-                histories.Sum(h => h.Series?.Count ?? 0), reason, ct);
+            if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()),
+                    histories.Sum(h => h.Series?.Count ?? 0), reason, ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a MIM job that failed was not recorded on it.",
+                    t.JobId, t.TransferId);
             return;
         }
 
@@ -261,7 +269,9 @@ public sealed class Orchestrator : BackgroundService
         {
             var reason = $"Still {string.Join(",", statuses.Distinct())} after {(int)age.TotalMinutes} min. " +
                          "The MIM job may still be running; verify in MIM before resubmitting.";
-            await _repo.FailStalledTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()), reason, ct);
+            if (!await _repo.FailStalledTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, string.Join(",", statuses.Distinct()), reason, ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a MIM job past the stall limit was not recorded on it.",
+                    t.JobId, t.TransferId);
         }
         else
         {
@@ -277,7 +287,8 @@ public sealed class Orchestrator : BackgroundService
     /// event, and a warning appended to the message of each request whose own series were unlisted, all in one transaction
     /// (a failure part-way leaves the transfer SUBMITTED for the next poll). None listed: FAILED with a TRANSFER_FAILED
     /// audit event, also in one transaction. Stored series short of ExpectedSeriesCount count as unlisted with an unknown modality.
-    /// A transfer without stored series falls back to comparing the count with ExpectedSeriesCount.
+    /// A transfer without stored series falls back to comparing the count with ExpectedSeriesCount. A FINISHED or FAILED
+    /// mark refused because the row no longer holds the claim logs a warning; a refused warned copy writes nothing and logs nothing.
     /// </summary>
     private async Task FinishCopyAsync(TransferRecord t, List<Dictionary<string, JsonElement>> series, CancellationToken ct)
     {
@@ -286,10 +297,17 @@ public sealed class Orchestrator : BackgroundService
         {
             var want = t.ExpectedSeriesCount ?? 0;
             if (series.Count < want)
-                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", series.Count,
-                    $"MIM finished but matched only {series.Count} of {want} series in the staging list.", ct);
-            else
-                await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct);
+            {
+                if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, "FINISHED", series.Count,
+                        $"MIM finished but matched only {series.Count} of {want} series in the staging list.", ct))
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a job history that lists fewer series than expected was not recorded on it.",
+                        t.JobId, t.TransferId);
+            }
+            else if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct))
+            {
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark for a job history that lists the expected number of series was not recorded on it.",
+                    t.JobId, t.TransferId);
+            }
             return;
         }
 
@@ -306,13 +324,17 @@ public sealed class Orchestrator : BackgroundService
 
         if (unlistedModalities.Count == 0)
         {
-            await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, null, ct);
+            if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", found, null, ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark for a job history that lists every requested series was not recorded on it.",
+                    t.JobId, t.TransferId);
         }
         else if (found == 0)
         {
             // The FAILED mark and its TRANSFER_FAILED audit event are written in one transaction (issue #25).
             var reason = $"MIM finished but its job history lists none of the {total} series requested.";
-            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, "FINISHED", 0, reason, ct);
+            if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, "FINISHED", 0, reason, ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a job history that lists none of the requested series was not recorded on it.",
+                    t.JobId, t.TransferId);
         }
         else
         {
