@@ -710,6 +710,161 @@ public sealed class OrchestratorTests : IAsyncLifetime
             () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer in flight under this claim; MIM's answer (NO_SERIES) on its last attempt was not recorded on it." }, Warnings));
     }
 
+    // Issue #39: the eight settling updates of the poll pass, applied and refused ------------------------------------
+
+    /// <summary>Answers the GET of one job history. When <paramref name="refused"/>, the row first passes to another claim: the pass has already read it.</summary>
+    private void AnswerHistory(string mimJobId, long t, bool refused, HttpStatusCode status, string body) =>
+        _mim.Get[$"job-history/{mimJobId}"] = () =>
+        {
+            if (refused) TakeClaim(t);
+            return (status, body);
+        };
+
+    /// <summary>Makes a transfer's submission 300 minutes old: past both stall limits.</summary>
+    private Task StallAsync(long t) =>
+        _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -300, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
+
+    /// <summary>Seeds a SUBMITTED COPY transfer with no stored series (mvr.RequestSeries) that expects <paramref name="expected"/> series.</summary>
+    private async Task<long> SubmittedCopyWithoutSeriesAsync(long job, string mimJobId, int expected)
+    {
+        var t = await SubmittedTransferAsync(job, mimJobId);
+        await _db.ExecAsync("UPDATE mvr.Transfer SET Kind = 'COPY', ExpectedSeriesCount = @expected WHERE TransferId = @t", new { expected, t });
+        return t;
+    }
+
+    /// <summary>
+    /// Runs one poll pass and checks its outcome. Applied: the transfer is <paramref name="applied"/>, the
+    /// <paramref name="auditType"/> event (if any) was written, and nothing was logged. Refused: the transfer is still
+    /// SUBMITTED with no reason and no <paramref name="auditType"/> event, and the only warning is <paramref name="warning"/>.
+    /// </summary>
+    private async Task PollAndCheckAsync(long t, bool refused, string applied, string? auditType, string warning)
+    {
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        var audit = auditType is null ? null : await AuditDetailsAsync(t, auditType);
+        if (refused)
+            Assert.Multiple(
+                () => Assert.Equal(TransferStatus.Submitted, rec.Status),
+                () => Assert.Null(rec.FailureReason),
+                () => Assert.True(audit is null or "", $"audit event written: {audit}"),
+                () => Assert.Equal(new[] { warning }, Warnings));
+        else
+            Assert.Multiple(
+                () => Assert.Equal(applied, rec.Status),
+                () => Assert.True(audit is null || audit.Length > 0, $"no {auditType} event"),
+                () => Assert.Empty(Warnings));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_missing_job_history_past_the_stall_limit_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-M");
+        await StallAsync(t);
+        AnswerHistory("J-M", t, refused, HttpStatusCode.NotFound, "");
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, null,
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for its missing MIM job history was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_finished_retrieval_finishes_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-R");
+        AnswerHistory("J-R", t, refused, HttpStatusCode.OK, JsonSerializer.Serialize(History("J-R", "FINISHED", withSeries: true)));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Finished, null,
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark was not recorded on it, though the series MIM listed were stored.");
+        // The series are stored before the guarded mark, so a refused mark leaves them behind, as the warning says.
+        Assert.Equal(1, await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t }));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_without_stored_series_short_of_the_count_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedCopyWithoutSeriesAsync(job, "J-C", expected: 2);
+        AnswerHistory("J-C", t, refused, HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, null,
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a job history that lists fewer series than expected was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_without_stored_series_at_the_count_finishes_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedCopyWithoutSeriesAsync(job, "J-C", expected: 2);
+        AnswerHistory("J-C", t, refused, HttpStatusCode.OK, CopyHistory("J-C", "9.1", "9.2"));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Finished, null,
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark for a job history that lists the expected number of series was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_listing_every_requested_series_finishes_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        AnswerHistory("J-C", t, refused, HttpStatusCode.OK, CopyHistory("J-C", "9.1", "9.2"));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Finished, null,
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark for a job history that lists every requested series was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_transfer_whose_mim_job_failed_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-F");
+        AnswerHistory("J-F", t, refused, HttpStatusCode.OK,
+            JsonSerializer.Serialize(new { jobId = "J-F", ruleName = Rule, status = "FAILED", failureReason = "synthetic failure" }));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a MIM job that failed was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_listing_none_of_the_requested_series_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var (_, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        AnswerHistory("J-C", t, refused, HttpStatusCode.OK, CopyHistory("J-C", "8.8"));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a job history that lists none of the requested series was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stalled_transfer_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-S");
+        await StallAsync(t);
+        AnswerHistory("J-S", t, refused, HttpStatusCode.OK, JsonSerializer.Serialize(new { jobId = "J-S", ruleName = Rule, status = "RUNNING" }));
+
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_STALLED",
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a MIM job past the stall limit was not recorded on it.");
+    }
+
     [Fact]
     public async Task A_failed_audit_leaves_a_transfer_with_a_job_id_conflict_failed_and_it_is_not_sent_again()
     {
