@@ -222,8 +222,9 @@ transfer in the meantime), nothing is written and the service log has a warning.
 transfer stays `FAILED` and the error is logged.
 
 Every update after the POST applies only while the transfer still holds this submission's claim. When a `NO_SERIES`
-mark, retry or `FAILED` mark is refused for that reason, the transfer stays as the other writer left it and the service
-log has a warning with MIM's error code.
+mark, retry or `FAILED` mark, or the return to `PENDING` after a submission that was not sent, is refused for that
+reason, the transfer stays as the other writer left it and the service log has a warning with the error code. After a
+refused return to `PENDING`, submissions still pause.
 
 The pause is held in memory, so restarting the service clears it; a still-broken token is then found again on the
 next submission. The exact mapping of HTTP replies is in [the architecture](architecture.md#how-replies-are-classified).
@@ -404,6 +405,11 @@ audit event (`RECONCILED`, `TRANSFER_FAILED` or `RESUBMIT`) are written in one t
 writes neither, the transfer stays `UNKNOWN`, and the next tick decides again. An adoption is audited only when the
 transfer was still `UNKNOWN` under the same claim. The exception is a job ID conflict: its `FAILED` mark is committed
 before `MIM_JOB_ID_CONFLICT` is audited, as for a submission.
+
+Each of these status changes applies only while the transfer still holds the claim the pass read with it. When one is
+refused for that reason (another writer settled or claimed the transfer in the meantime), nothing is written, the
+transfer stays as the other writer left it, and the service log has a warning that names what was not recorded: the
+adopted MIM job, the `FAILED` mark of a held transfer or of one out of attempts, or the resubmission.
 
 Age is measured from `SubmittedAt`. The verification plan for this behaviour is in
 [verification of reconciliation](known-limitations.md#verify-reconciliation).

@@ -899,6 +899,109 @@ public sealed class OrchestratorTests : IAsyncLifetime
                 () => Assert.Equal(new[] { $"Job {job}: copy transfer {t} finished; {rec.FailureReason}" }, Warnings));
     }
 
+    // Issue #42: the three settling updates of the reconciliation pass and the submit pass's revert, applied and refused.
+
+    /// <summary>
+    /// Runs one reconciliation pass and checks its outcome. When <paramref name="refused"/>, the row passes to another claim
+    /// once the pass has read its list of UNKNOWN transfers. Applied: the transfer is <paramref name="applied"/>, the
+    /// <paramref name="auditType"/> event was written, and nothing was logged. Refused: the transfer is still UNKNOWN with no
+    /// reason and no <paramref name="auditType"/> event, and the only warning is <paramref name="warning"/>.
+    /// </summary>
+    private async Task ReconcileAndCheckAsync(long t, bool refused, string applied, string auditType, string warning)
+    {
+        var taken = false;
+        if (refused)
+            _mim.BeforeRecentActivity = () =>
+            {
+                if (taken) return;
+                TakeClaim(t);
+                taken = true;
+            };
+
+        await Engine().ReconcileUnknownAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        var audit = await AuditDetailsAsync(t, auditType);
+        if (refused)
+            Assert.Multiple(
+                () => Assert.True(taken, "the claim was never taken"),
+                () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+                () => Assert.Null(rec.FailureReason),
+                () => Assert.Equal("", audit),
+                () => Assert.Equal(new[] { warning }, Warnings));
+        else
+            Assert.Multiple(
+                () => Assert.Equal(applied, rec.Status),
+                () => Assert.NotEqual("", audit),
+                () => Assert.Empty(Warnings));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_transfer_held_past_the_stall_limit_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 300);
+        _mim.RecentActivity["RUNNING"] = new[] { History("J-P", "RUNNING", withSeries: false, minutesAgo: 299) };
+
+        await ReconcileAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a transfer held for unattributed MIM jobs was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_transfer_due_for_resubmission_is_requeued_or_its_refused_requeue_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
+
+        await ReconcileAndCheckAsync(t, refused, TransferStatus.Pending, "RESUBMIT",
+            $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; the resubmission after no MIM job was found was not scheduled.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_transfer_out_of_attempts_fails_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 3); // MaxSubmitAttempts is 3 by default
+
+        await ReconcileAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a transfer out of submit attempts was not recorded on it.");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_submission_not_sent_goes_back_to_pending_or_its_refused_revert_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await _db.SeedTransferAsync(job, TransferStatus.Pending);
+        _mim.Post = () =>
+        {
+            if (refused) TakeClaim(t); // while the POST is in flight, the row passes to another claim
+            return (HttpStatusCode.Unauthorized, "");
+        };
+
+        await Engine().SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        if (refused)
+            Assert.Multiple(
+                () => Assert.Equal(TransferStatus.Unknown, rec.Status),
+                () => Assert.Equal(1, rec.Attempts),   // the attempt was not given back
+                () => Assert.Null(rec.FailureReason),
+                () => Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; the return to PENDING after a submission that was not sent (HTTP_401) was not recorded on it." }, Warnings));
+        else
+            Assert.Multiple(
+                () => Assert.Equal(TransferStatus.Pending, rec.Status),
+                () => Assert.Equal(0, rec.Attempts),
+                () => Assert.Empty(Warnings));
+    }
+
     [Fact]
     public async Task A_failed_audit_leaves_a_transfer_with_a_job_id_conflict_failed_and_it_is_not_sent_again()
     {
