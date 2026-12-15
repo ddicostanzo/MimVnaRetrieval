@@ -80,7 +80,7 @@ namespace MimVnaRetrieval.Tests.XmlDocs.Samples
         public TOut Map<TOut>(Func<T, TOut> f) => f(default!);
 
         /// <summary>Generic method with two method type parameters.</summary>
-        public void Gen<TA, TB>(TA a, TB b, Dictionary<TA, List<TB>> d) { }
+        public void Gen<TA, TB>(TA a, TB b, Dictionary<TA, List<TB>> d) where TA : notnull { }
 
         /// <summary>Binary operator.</summary>
         public static DocIdSample<T> operator +(DocIdSample<T> a, DocIdSample<T> b) => a;
