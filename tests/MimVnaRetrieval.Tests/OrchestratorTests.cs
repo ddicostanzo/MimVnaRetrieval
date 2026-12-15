@@ -865,6 +865,40 @@ public sealed class OrchestratorTests : IAsyncLifetime
             $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a MIM job past the stall limit was not recorded on it.");
     }
 
+    // Issue #41: a warned copy's refused finish is logged like the other poll-pass marks.
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_copy_listing_some_of_the_requested_series_finishes_with_a_warning_or_its_refused_mark_is_logged(bool refused)
+    {
+        var job = await _db.SeedJobAsync();
+        var (request, t) = await SubmittedCopyAsync(job, "J-C", "9.1", "9.2");
+        AnswerHistory("J-C", t, refused, HttpStatusCode.OK, CopyHistory("J-C", "9.1"));
+        var refusal = $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark for a job history that lists only some of the requested series was not recorded on it.";
+
+        await Engine().PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        var audit = await AuditDetailsAsync(t, "COPY_SERIES_UNLISTED");
+        var (_, message) = await RequestAsync(request);
+        if (refused)
+            Assert.Multiple(
+                () => Assert.Equal(TransferStatus.Submitted, rec.Status),
+                () => Assert.Null(rec.FailureReason),
+                () => Assert.Equal("", audit),
+                () => Assert.Null(message),
+                () => Assert.Equal(new[] { refusal }, Warnings));
+        else
+            Assert.Multiple(
+                () => Assert.Equal(TransferStatus.Finished, rec.Status),
+                () => Assert.NotNull(rec.FailureReason),   // the warning: the warned-copy signal
+                () => Assert.Equal(rec.FailureReason, audit),
+                () => Assert.NotNull(message),
+                // The applied finish logs its own warning ("copy transfer ... finished; ..."), never the refusal.
+                () => Assert.Equal(new[] { $"Job {job}: copy transfer {t} finished; {rec.FailureReason}" }, Warnings));
+    }
+
     [Fact]
     public async Task A_failed_audit_leaves_a_transfer_with_a_job_id_conflict_failed_and_it_is_not_sent_again()
     {

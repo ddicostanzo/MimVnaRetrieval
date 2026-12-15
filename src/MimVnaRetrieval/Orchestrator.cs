@@ -191,8 +191,7 @@ public sealed class Orchestrator : BackgroundService
     /// Otherwise only the checked time is updated. A FAILED status that carries an audit event (TRANSFER_FAILED,
     /// TRANSFER_STALLED) is written with that event in one transaction, so a failure part-way leaves the transfer SUBMITTED.
     /// Each FINISHED or FAILED mark applies only under the claim the pass read; a refused one (another writer settled or
-    /// claimed the row) leaves the row and the audit trail unchanged and logs a warning, apart from a warned copy's
-    /// (FinishCopyAsync). A retrieval's series are stored before its mark and stay stored if the mark is refused.
+    /// claimed the row) leaves the row and the audit trail unchanged and logs a warning. A retrieval's series are stored before its mark and stay stored if the mark is refused.
     /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is
     /// logged and the loop moves to the next.
     /// </summary>
@@ -288,7 +287,7 @@ public sealed class Orchestrator : BackgroundService
     /// (a failure part-way leaves the transfer SUBMITTED for the next poll). None listed: FAILED with a TRANSFER_FAILED
     /// audit event, also in one transaction. Stored series short of ExpectedSeriesCount count as unlisted with an unknown modality.
     /// A transfer without stored series falls back to comparing the count with ExpectedSeriesCount. A FINISHED or FAILED
-    /// mark refused because the row no longer holds the claim logs a warning; a refused warned copy writes nothing and logs nothing.
+    /// mark refused because the row no longer holds the claim logs a warning; a refused warned copy writes nothing and also logs one.
     /// </summary>
     private async Task FinishCopyAsync(TransferRecord t, List<Dictionary<string, JsonElement>> series, CancellationToken ct)
     {
@@ -361,6 +360,9 @@ public sealed class Orchestrator : BackgroundService
             // The mark, the audit event and the request warnings are written in one transaction (issue #14).
             if (await _repo.FinishWarnedCopyAsync(t.JobId, t.TransferId, t.ClaimToken, found, warning, requestWarnings, ct))
                 _log.LogWarning("Job {JobId}: copy transfer {TransferId} finished; {Warning}", t.JobId, t.TransferId, warning);
+            else
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark for a job history that lists only some of the requested series was not recorded on it.",
+                    t.JobId, t.TransferId);
         }
     }
 
