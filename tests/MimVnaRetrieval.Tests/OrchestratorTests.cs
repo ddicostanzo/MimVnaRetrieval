@@ -782,7 +782,11 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await PollAndCheckAsync(t, refused, TransferStatus.Finished, null,
             $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark and the series MIM listed were not recorded on it.");
         // Issue #43: the series are stored in the same transaction as the guarded mark, so a refused mark stores none.
-        Assert.Equal(refused ? 0 : 1, await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t }));
+        var stored = await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t });
+        var seriesCount = await _db.ScalarAsync<int>("SELECT COALESCE(SeriesCount, -1) FROM mvr.Transfer WHERE TransferId = @t", new { t });
+        Assert.Multiple(
+            () => Assert.Equal(refused ? 0 : 1, stored),
+            () => Assert.Equal(refused ? -1 : 1, seriesCount));
     }
 
     [Fact]
