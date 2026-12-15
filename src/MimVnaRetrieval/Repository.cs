@@ -1206,20 +1206,37 @@ WHERE t.JobId = @jobId AND t.Status NOT IN ('FAILED','CANCELLED')", new { jobId 
     }
 
     /// <summary>
-    /// Saves the result of selecting series for one request, in one transaction: inserts a COPY transfer (PENDING) per new copy, one
-    /// mvr.RequestSeries row per decision (skipped if already stored), and sets the request's Status, Message, MatchedStudyCount and
-    /// SelectedSeriesCount. The request update has no status guard.
+    /// Saves the result of selecting series for one request, in one transaction: sets the request's Status, Message,
+    /// MatchedStudyCount and SelectedSeriesCount, then inserts a COPY transfer (PENDING) per new copy and one mvr.RequestSeries row
+    /// per decision (skipped if already stored). The request update comes first and applies only while the request is still
+    /// PENDING (compare-and-swap); when it does not apply, the transaction is rolled back and nothing is written.
     /// </summary>
     /// <param name="request">The request being decided.</param>
     /// <param name="outcome">The selection result: new request status, message, matched study count and per-series decisions.</param>
     /// <param name="newCopies">COPY transfers to create for selected series not yet queued.</param>
     /// <param name="alreadyQueued">Series UID to existing COPY transfer id, so already-queued series point at their existing transfer.</param>
     /// <param name="ct">Cancels the database call.</param>
-    public async Task SaveSelectionAsync(RequestRecord request, SelectionOutcome outcome, IReadOnlyList<NewCopy> newCopies,
+    /// <returns>True when the selection was saved; false when the request was no longer PENDING, and nothing was written.</returns>
+    public async Task<bool> SaveSelectionAsync(RequestRecord request, SelectionOutcome outcome, IReadOnlyList<NewCopy> newCopies,
                                          IReadOnlyDictionary<string, long> alreadyQueued, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+
+        var saved = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Status = @Status, Message = @Message, MatchedStudyCount = @Matched,
+    SelectedSeriesCount = @Selected, UpdatedAt = SYSDATETIMEOFFSET()
+WHERE RequestPk = @RequestPk AND Status = 'PENDING'",
+            new
+            {
+                request.RequestPk, outcome.Status, outcome.Message, Matched = outcome.MatchedStudies,
+                Selected = outcome.Decisions.Count(x => x.Selected)
+            }, ct, tx));
+        if (saved != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
 
         var transferByUid = new Dictionary<string, long>(alreadyQueued, StringComparer.Ordinal);
         foreach (var copy in newCopies)
@@ -1249,30 +1266,27 @@ VALUES (@RequestPk, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @Modality
                 }, ct, tx));
         }
 
-        await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Request SET Status = @Status, Message = @Message, MatchedStudyCount = @Matched,
-    SelectedSeriesCount = @Selected, UpdatedAt = SYSDATETIMEOFFSET()
-WHERE RequestPk = @RequestPk",
-            new
-            {
-                request.RequestPk, outcome.Status, outcome.Message, Matched = outcome.MatchedStudies,
-                Selected = outcome.Decisions.Count(x => x.Selected)
-            }, ct, tx));
-
         await tx.CommitAsync(ct);
+        return true;
     }
 
-    /// <summary>Sets a request's status and message and stamps UpdatedAt. Unconditional: no check of the current status.</summary>
+    /// <summary>
+    /// Sets a request's status and message and stamps UpdatedAt, only while the request still has the status the caller read
+    /// (compare-and-swap), so a caller working from a stale record cannot overwrite a status another writer set meanwhile.
+    /// </summary>
     /// <param name="requestPk">mvr.Request.RequestPk.</param>
+    /// <param name="fromStatus">The <see cref="RequestStatus"/> the caller read; the update applies only while the request still has it.</param>
     /// <param name="status">A <see cref="RequestStatus"/> value.</param>
     /// <param name="message">Explanation, truncated to 1000 characters; null clears it.</param>
     /// <param name="ct">Cancels the database call.</param>
-    public async Task SetRequestStatusAsync(long requestPk, string status, string? message, CancellationToken ct)
+    /// <returns>True when the request was updated; false when it no longer had <paramref name="fromStatus"/>, and nothing was written.</returns>
+    public async Task<bool> SetRequestStatusAsync(long requestPk, string fromStatus, string status, string? message, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
-        await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Request SET Status = @status, Message = @message, UpdatedAt = SYSDATETIMEOFFSET() WHERE RequestPk = @requestPk",
-            new { requestPk, status, message = MimAssistantClient.Truncate(message, 1000) }, ct));
+        return await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Request SET Status = @status, Message = @message, UpdatedAt = SYSDATETIMEOFFSET()
+WHERE RequestPk = @requestPk AND Status = @fromStatus",
+            new { requestPk, fromStatus = Ansi(fromStatus, 32), status, message = MimAssistantClient.Truncate(message, 1000) }, ct)) == 1;
     }
 
     /// <summary>Reads all requests with a status.</summary>

@@ -305,6 +305,11 @@ rule is applied per request, so `CLOSEST_STUDY` picks one study per request acro
 The outcome is saved in one transaction: the request status, message, matched study count, selected series count, a
 row in `mvr.RequestSeries` for each decision and, for `COPYING`, the new copy transfers.
 
+Each of these request updates (the `FAILED` or `CANCELLED` mark in step 1, or the saved outcome) applies only while the
+request is still `PENDING`. If another writer changed it after the pass read it (for example, a cancellation), nothing
+is written: no decisions are stored and no copy is queued, and the service log has a warning that names what was not
+recorded.
+
 ## Copy
 
 For `COPYING`, the selected series are copied from the staging list to the destination:
@@ -329,6 +334,9 @@ request the failure text comes first, then any other text, then the warnings or 
 long the failure text and the other text are cut (ending in "…") and the summary is kept whole. The summary leaves at
 least the first 200 characters of the failure text and other text: if it would not, more of its modalities are merged
 into "j other modalities".
+
+The update applies only while the request is still `COPYING`. If another writer changed it after the pass read it,
+nothing is written and the service log has a warning that names the mark that was not recorded.
 
 **Jobs (pass 8).** A `VALIDATED` or `RUNNING` job closes when it has no open request and no `UNKNOWN` or `SUBMITTED`
 transfer. It becomes `COMPLETED_WITH_ISSUES` if any request is `FAILED` or `REVIEW_REQUIRED`, or if at least one copy
