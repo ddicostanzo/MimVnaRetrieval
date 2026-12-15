@@ -771,14 +771,15 @@ WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested 
     /// <param name="nextAttemptAt">Earliest time to submit again (the engine's submit pause).</param>
     /// <param name="reason">Stored in FailureReason.</param>
     /// <param name="ct">Cancels the database call.</param>
+    /// <returns>True when the row was UNKNOWN with this claim and is PENDING again; false for a stale writer, with nothing changed.</returns>
     /// <remarks>Sets the row back to PENDING and decrements Attempts (not below 0). Does nothing if the claim no longer matches.</remarks>
-    public async Task RevertSubmitAsync(long transferId, Guid? claim, DateTimeOffset nextAttemptAt, string reason, CancellationToken ct)
+    public async Task<bool> RevertSubmitAsync(long transferId, Guid? claim, DateTimeOffset nextAttemptAt, string reason, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
-        await cn.ExecuteAsync(Cmd(@"
+        return await cn.ExecuteAsync(Cmd(@"
 UPDATE mvr.Transfer SET Status = 'PENDING', Attempts = CASE WHEN Attempts > 0 THEN Attempts - 1 ELSE 0 END,
     SubmittedAt = NULL, NextAttemptAt = @nextAttemptAt, FailureReason = @reason
-WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct));
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct)) == 1;
     }
 
     /// <summary>UNKNOWN -> SUBMITTED. Returns false if the row is no longer UNKNOWN (a stale writer).</summary>

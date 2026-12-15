@@ -397,7 +397,9 @@ public sealed class Orchestrator : BackgroundService
     /// transfer is older than ReconcileGraceMinutes; then, if a possible match exists (possible &gt; 0), hold and FAIL only after the
     /// stall limit; if nothing fits, requeue for resubmission while Attempts is below MaxSubmitAttempts, else FAIL.
     /// An adoption, a FAIL or a requeue here is written with its audit event (RECONCILED, TRANSFER_FAILED, RESUBMIT) in one
-    /// transaction, so a failure part-way leaves the transfer UNKNOWN. If MIM cannot be queried the whole pass is deferred.
+    /// transaction, so a failure part-way leaves the transfer UNKNOWN. Each applies only under the claim the pass read; a
+    /// refused one (another writer settled or claimed the row) writes nothing and logs a warning naming what was not
+    /// recorded. If MIM cannot be queried the whole pass is deferred.
     /// </summary>
     /// <param name="ct">Cancels the database and MIM calls.</param>
     internal async Task ReconcileUnknownAsync(CancellationToken ct)
@@ -447,21 +449,27 @@ public sealed class Orchestrator : BackgroundService
             if (age > stall)
             {
                 var why = $"{possible} unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.";
-                await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, why, ct);
+                if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, why, ct))
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a transfer held for unattributed MIM jobs was not recorded on it.",
+                        t.JobId, t.TransferId);
             }
             return;
         }
 
         if (t.Attempts < _opt.MaxSubmitAttempts)
         {
-            await _repo.RequeueWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, DateTimeOffset.Now,
-                "No MIM job found after an uncertain submission; resubmitting.",
-                $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct);
+            if (!await _repo.RequeueWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, DateTimeOffset.Now,
+                    "No MIM job found after an uncertain submission; resubmitting.",
+                    $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; the resubmission after no MIM job was found was not scheduled.",
+                    t.JobId, t.TransferId);
         }
         else
         {
             var reason = $"Submission outcome unknown after {t.Attempts} attempts; no matching MIM job found. Check the MIM Assistant service log.";
-            await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, reason, ct);
+            if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, reason, ct))
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a transfer out of submit attempts was not recorded on it.",
+                    t.JobId, t.TransferId);
         }
     }
 
@@ -549,8 +557,9 @@ public sealed class Orchestrator : BackgroundService
     /// is put back without using an attempt and both submit passes pause for 5 minutes. Does nothing while paused.
     /// The FAILED mark of a rejection or of a job ID conflict commits before its audit event (TRANSFER_REJECTED,
     /// MIM_JOB_ID_CONFLICT) and is never rolled back: MIM has answered, and a transfer left UNKNOWN could be submitted again.
-    /// The updates after the POST are guarded by the claim. When MIM accepted, rejected or answered NO_SERIES and the update
-    /// is refused (the row passed to another claim), nothing changes and a warning names the MIM job ID or error code.
+    /// The updates after the POST are guarded by the claim. When MIM accepted, rejected or answered NO_SERIES, or the POST
+    /// was not sent, and the update is refused (the row passed to another claim), nothing changes and a warning names the
+    /// MIM job ID or error code. A refused revert after NotSent still pauses submissions.
     /// </summary>
     /// <param name="kind">The transfer kind to submit: "RETRIEVE" (VNA to staging) or "COPY" (staging list to destination).</param>
     /// <param name="globalLimit">Most transfers of this kind allowed to be active at once (MaxConcurrentRetrievals or MaxConcurrentCopies).</param>
@@ -603,7 +612,9 @@ public sealed class Orchestrator : BackgroundService
                 // Circuit breaker: an auth/token/throttling problem affects every transfer. Put this one back without
                 // consuming an attempt and pause both submit passes.
                 _submitPausedUntil = DateTimeOffset.Now + SubmitPause;
-                await _repo.RevertSubmitAsync(t.TransferId, t.ClaimToken, _submitPausedUntil, $"{result.ErrorCode}: {result.Message}", ct);
+                if (!await _repo.RevertSubmitAsync(t.TransferId, t.ClaimToken, _submitPausedUntil, $"{result.ErrorCode}: {result.Message}", ct))
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; the return to PENDING after a submission that was not sent ({Code}) was not recorded on it.",
+                        t.JobId, t.TransferId, result.ErrorCode);
                 _log.LogError("MIM submissions paused: {Code} {Message}. For token errors, check the MIM Assistant token (protect-token).",
                     result.ErrorCode, result.Message);
                 return;
