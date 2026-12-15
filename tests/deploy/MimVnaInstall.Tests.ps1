@@ -52,19 +52,24 @@ Describe 'Set-MimDataRootPaths' {
         $settings = Join-Path $TestDrive 'nodrive.json'
         Copy-Item $source $settings
 
-        Set-MimDataRootPaths -SettingsPath $settings -DataRoot ($letter + ':\Data Root\MVR\') -ErrorAction SilentlyContinue | Out-Null
+        Set-MimDataRootPaths -SettingsPath $settings -DataRoot ($letter + ':\Data Root\MVR\') | Out-Null
 
         $after = Get-Content $settings -Raw | ConvertFrom-Json
         $after.Service.InboxPath | Should Be ($letter + ':\Data Root\MVR\Inbox')
         $after.MimApi.TokenFile  | Should Be ($letter + ':\Data Root\MVR\Secrets\mim-assistant-token.bin')
     }
 
-    It 'writes backslash paths for a DataRoot given with forward slashes or as a bare drive' {
-        $settings = Join-Path $TestDrive 'shapes.json'
+    It 'writes backslash paths for a DataRoot given with forward slashes' {
+        $settings = Join-Path $TestDrive 'slashes.json'
         Copy-Item $source $settings
 
         Set-MimDataRootPaths -SettingsPath $settings -DataRoot 'C:/Data Root/MVR/' | Out-Null
         (Get-Content $settings -Raw | ConvertFrom-Json).Service.InboxPath | Should Be 'C:\Data Root\MVR\Inbox'
+    }
+
+    It 'writes backslash paths for a DataRoot given as a bare drive' {
+        $settings = Join-Path $TestDrive 'baredrive.json'
+        Copy-Item $source $settings
 
         Set-MimDataRootPaths -SettingsPath $settings -DataRoot 'C:' | Out-Null
         (Get-Content $settings -Raw | ConvertFrom-Json).Service.InboxPath | Should Be 'C:\Inbox'
