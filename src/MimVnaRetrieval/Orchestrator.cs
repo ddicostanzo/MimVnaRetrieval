@@ -191,7 +191,8 @@ public sealed class Orchestrator : BackgroundService
     /// Otherwise only the checked time is updated. A FAILED status that carries an audit event (TRANSFER_FAILED,
     /// TRANSFER_STALLED) is written with that event in one transaction, so a failure part-way leaves the transfer SUBMITTED.
     /// Each FINISHED or FAILED mark applies only under the claim the pass read; a refused one (another writer settled or
-    /// claimed the row) leaves the row and the audit trail unchanged and logs a warning. A retrieval's series are stored before its mark and stay stored if the mark is refused.
+    /// claimed the row) leaves the row and the audit trail unchanged and logs a warning. A retrieval's series are stored in
+    /// the same transaction as its mark, so a refused mark stores none.
     /// A transient MIM or network error leaves the transfer for the next tick; an unexpected error on one transfer is
     /// logged and the loop moves to the next.
     /// </summary>
@@ -241,9 +242,10 @@ public sealed class Orchestrator : BackgroundService
             var series = histories.Where(h => h.Series is not null).SelectMany(h => h.Series!).ToList();
             if (t.Kind == "RETRIEVE")
             {
-                await _repo.SaveRetrievedSeriesAsync(t.TransferId, series.Select(ToSeriesRecord).Where(s => s.SeriesInstanceUid.Length > 0), ct);
-                if (!await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Finished, "FINISHED", series.Count, null, ct))
-                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark was not recorded on it, though the series MIM listed were stored.",
+                // The mark and the series are written in one transaction (issue #43).
+                if (!await _repo.FinishRetrievalAsync(t.TransferId, t.ClaimToken, series.Count,
+                        series.Select(ToSeriesRecord).Where(s => s.SeriesInstanceUid.Length > 0), ct))
+                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FINISHED mark and the series MIM listed were not recorded on it.",
                         t.JobId, t.TransferId);
             }
             else

@@ -780,9 +780,36 @@ public sealed class OrchestratorTests : IAsyncLifetime
         AnswerHistory("J-R", t, refused, HttpStatusCode.OK, JsonSerializer.Serialize(History("J-R", "FINISHED", withSeries: true)));
 
         await PollAndCheckAsync(t, refused, TransferStatus.Finished, null,
-            $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark was not recorded on it, though the series MIM listed were stored.");
-        // The series are stored before the guarded mark, so a refused mark leaves them behind, as the warning says.
-        Assert.Equal(1, await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t }));
+            $"Job {job}: transfer {t} was no longer in flight under this claim; the FINISHED mark and the series MIM listed were not recorded on it.");
+        // Issue #43: the series are stored in the same transaction as the guarded mark, so a refused mark stores none.
+        Assert.Equal(refused ? 0 : 1, await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t }));
+    }
+
+    [Fact]
+    public async Task A_failed_series_insert_leaves_a_finished_retrieval_submitted_and_the_next_poll_finishes_it()
+    {
+        var job = await _db.SeedJobAsync();
+        var t = await SubmittedTransferAsync(job, "J-R");
+        _mim.Get["job-history/J-R"] = () => (HttpStatusCode.OK, JsonSerializer.Serialize(History("J-R", "FINISHED", withSeries: true)));
+        await _db.ExecAsync("CREATE TRIGGER mvr.TestFailSeries ON mvr.RetrievedSeries AFTER INSERT AS THROW 50000, 'injected failure', 1;");
+        var engine = Engine();
+
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        var rec = await _db.GetTransferRecordAsync(t);
+        var stored = await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t });
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Submitted, rec.Status),
+            () => Assert.Equal(0, stored));
+
+        await _db.ExecAsync("DROP TRIGGER mvr.TestFailSeries");
+        await engine.PollSubmittedAsync(CancellationToken.None);
+
+        rec = await _db.GetTransferRecordAsync(t);
+        stored = await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RetrievedSeries WHERE TransferId = @t", new { t });
+        Assert.Multiple(
+            () => Assert.Equal(TransferStatus.Finished, rec.Status),
+            () => Assert.Equal(1, stored));
     }
 
     [Theory]

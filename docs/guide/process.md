@@ -238,7 +238,7 @@ one transfer:
 |---|---|
 | A network or MIM error while polling | Left for the next tick (a warning is logged). |
 | A job ID MIM no longer has (HTTP 404) | Wait. Once older than the stall limit: `FAILED`, "MIM job history not found." |
-| Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count. |
+| Every job is `FINISHED`, retrieval | The series MIM listed are stored (`mvr.RetrievedSeries`), and the transfer is `FINISHED` with the series count, in one transaction. |
 | Every job is `FINISHED`, copy, every requested series listed | `FINISHED`. Series are compared by UID (`mvr.RequestSeries`); a UID listed twice, or one that was not requested, does not count. |
 | Every job is `FINISHED`, copy, some requested series not listed | `FINISHED` with the warning "MIM job history lists n of m series; verify the unlisted series at the destination (unlisted: j MR)", audit `COPY_SERIES_UNLISTED`. Each request whose own series were unlisted gets the same kind of warning, with its own counts, in its message; a request sharing the copy whose series were all listed gets none. Once the next warning would push a request's message past 1000 characters, all its warnings are replaced by one sentence, "k copies list fewer series than requested (unlisted: j MR, ...); see COPY_SERIES_UNLISTED in the audit trail.", where k is the number of copies that warned about this request's own series ("1 copy lists ..." when k is 1) and each j is a count of unlisted series; later warnings update that sentence. The sentence goes after the request's other text; if both together would pass the limit, the other text is cut (ending in "…") and the sentence is kept whole. If the sentence alone would pass the limit, its least frequent modalities are merged into one "j other modalities" entry, which later merges add to; from then on the per-modality totals are approximate, while k and the sum of the counts stay exact. The transfer status, the audit event and the request warnings are written in one transaction, so a stop or error part-way writes none of them and the next poll settles the copy again. The job closes `COMPLETED_WITH_ISSUES` (see [Close-out](#close-out)). Stored series short of the expected count count as unlisted ("unknown modality"). MIM lists only the series that triggered the job, so a short list does not prove a series is missing, and the API cannot query the destination. |
 | Every job is `FINISHED`, copy, none of the requested series listed | `FAILED`: "MIM finished but its job history lists none of the m series requested.", audit `TRANSFER_FAILED`. |
@@ -256,7 +256,8 @@ Each `FINISHED` or `FAILED` mark above applies only while the transfer still hol
 When a mark is refused for that reason (another writer settled or claimed the transfer in the meantime), the transfer
 row and its audit trail are left as the other writer left them. The service log has a warning that names the mark and
 its cause; for a copy that would have finished with a warning, no request gets that warning either. The series of a
-finished retrieval are stored before its mark, so they stay stored when the mark is refused.
+finished retrieval are stored in the same transaction as its mark, so a refused mark stores none of them, and a stop or
+error part-way writes neither and leaves the transfer `SUBMITTED` for the next tick.
 
 The stall limit is `Service:RetrievalStallMinutes` for a retrieval and `Service:CopyStallMinutes` for a copy,
 measured from `SubmittedAt`. In testing a 33-series brain MR window took about 8.5 minutes.

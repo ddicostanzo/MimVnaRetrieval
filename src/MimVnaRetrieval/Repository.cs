@@ -177,7 +177,7 @@ public sealed class TransferRecord
 /// <summary>A row of mvr.RetrievedSeries: a series MIM reported for a finished RETRIEVE transfer. Also the input of selection.</summary>
 public sealed class SeriesRecord
 {
-    /// <summary>mvr.RetrievedSeries.TransferId: the RETRIEVE transfer that brought the series in. Set by SaveRetrievedSeriesAsync.</summary>
+    /// <summary>mvr.RetrievedSeries.TransferId: the RETRIEVE transfer that brought the series in. Set by FinishRetrievalAsync.</summary>
     public long TransferId { get; set; }
     /// <summary>mvr.RetrievedSeries.SeriesInstanceUid: DICOM series UID; with TransferId the primary key.</summary>
     public string SeriesInstanceUid { get; set; } = "";
@@ -895,14 +895,33 @@ WHERE MimJobId = @mimJobId OR ',' + COALESCE(AdditionalMimJobIds, '') + ',' LIKE
             new { mimJobId = Ansi(mimJobId, 64) }, ct)) > 0;
     }
 
-    /// <summary>Stores the series MIM reported for a finished retrieval, in one transaction. A series already stored for the transfer is skipped, so repeating the call is safe.</summary>
+    /// <summary>
+    /// Finishes a RETRIEVE whose MIM jobs all FINISHED, in one transaction: the guarded in-flight -> FINISHED mark (as
+    /// <see cref="MarkTerminalAsync"/> does it, MimStatus FINISHED) first, then the series MIM reported. A refused mark
+    /// writes nothing, so no series are stored for a transfer another writer settled or claimed. A stop or error part-way
+    /// writes neither, so the transfer stays SUBMITTED and the next poll settles it again. A series already stored for the
+    /// transfer is skipped.
+    /// </summary>
     /// <param name="transferId">The RETRIEVE transfer; also written into each record's TransferId.</param>
+    /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
+    /// <param name="seriesCount">Series MIM listed, stored as SeriesCount.</param>
     /// <param name="series">Series to insert into mvr.RetrievedSeries.</param>
-    /// <param name="ct">Cancels the database call.</param>
-    public async Task SaveRetrievedSeriesAsync(long transferId, IEnumerable<SeriesRecord> series, CancellationToken ct)
+    /// <param name="ct">Cancels the database calls.</param>
+    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim, is now FINISHED and its series are stored; false for a stale writer, with nothing written.</returns>
+    public async Task<bool> FinishRetrievalAsync(long transferId, Guid? claim, int seriesCount, IEnumerable<SeriesRecord> series, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var marked = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'FINISHED', MimStatus = 'FINISHED', SeriesCount = @seriesCount,
+    FailureReason = NULL, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { transferId, claim, seriesCount }, ct, tx));
+        if (marked != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
         foreach (var s in series)
         {
             s.TransferId = transferId;
@@ -914,6 +933,7 @@ VALUES (@TransferId, @SeriesInstanceUid, @StudyInstanceUid, @StudyDate, @StudyDa
     @StudyDescription, @SeriesDescription, @PatientId);", s, ct, tx));
         }
         await tx.CommitAsync(ct);
+        return true;
     }
 
     /// <summary>
