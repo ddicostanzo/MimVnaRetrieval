@@ -680,8 +680,9 @@ public sealed class Orchestrator : BackgroundService
     /// cancelled one CANCELLED. Otherwise <see cref="SelectionEngine"/> chooses the series, and for a COPYING outcome the selected
     /// series that no live COPY transfer of the job already carries are queued, MaxSeriesPerCopyRequest per transfer. A series
     /// another request of the job already queued is not queued again: the request points at that transfer. The new transfers, the
-    /// decisions and the request's status are saved in one transaction. An unexpected error on one request is logged and the
-    /// loop moves to the next.
+    /// decisions and the request's status are saved in one transaction. Each request update applies only while the request is
+    /// still PENDING; when it is not (another writer changed it after this pass read it), nothing is written and a warning is
+    /// logged. An unexpected error on one request is logged and the loop moves to the next.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task RunSelectionAsync(CancellationToken ct)
@@ -699,13 +700,17 @@ public sealed class Orchestrator : BackgroundService
         var failed = states.Where(s => s.Status == TransferStatus.Failed).ToList();
         if (failed.Count > 0)
         {
-            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
-                "VNA retrieval failed: " + string.Join(" | ", failed.Select(f => f.FailureReason)), ct);
+            if (!await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Pending, RequestStatus.Failed,
+                    "VNA retrieval failed: " + string.Join(" | ", failed.Select(f => f.FailureReason)), ct))
+                _log.LogWarning("Job {JobId} request {RequestId} was no longer PENDING; its FAILED mark after a failed retrieval was not recorded.",
+                    req.JobId, req.RequestId);
             return;
         }
         if (states.Any(s => s.Status == TransferStatus.Cancelled))
         {
-            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Cancelled, "Retrieval cancelled.", ct);
+            if (!await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Pending, RequestStatus.Cancelled, "Retrieval cancelled.", ct))
+                _log.LogWarning("Job {JobId} request {RequestId} was no longer PENDING; its CANCELLED mark after a cancelled retrieval was not recorded.",
+                    req.JobId, req.RequestId);
             return;
         }
 
@@ -740,8 +745,10 @@ public sealed class Orchestrator : BackgroundService
             }
         }
 
-        await _repo.SaveSelectionAsync(req, outcome, newCopies, queued, ct);
-        if (outcome.Status != RequestStatus.Copying)
+        if (!await _repo.SaveSelectionAsync(req, outcome, newCopies, queued, ct))
+            _log.LogWarning("Job {JobId} request {RequestId} was no longer PENDING; its selection ({Status}) was not recorded and no copy was queued.",
+                req.JobId, req.RequestId, outcome.Status);
+        else if (outcome.Status != RequestStatus.Copying)
             _log.LogInformation("Job {JobId} request {RequestId}: {Status}.", req.JobId, req.RequestId, outcome.Status);
     }
 
@@ -749,7 +756,8 @@ public sealed class Orchestrator : BackgroundService
     /// <summary>
     /// Pass 7: closes every COPYING request whose copy transfers are all terminal. All FINISHED: COMPLETED, keeping the
     /// request message, which already holds any unlisted-series warnings (FinishCopyAsync). Otherwise FAILED with the
-    /// failed copies' reasons, followed by the existing message.
+    /// failed copies' reasons, followed by the existing message. The update applies only while the request is still COPYING;
+    /// when it is not, nothing is written and a warning is logged.
     /// </summary>
     /// <param name="ct">Cancels the database calls.</param>
     internal async Task CloseRequestsAsync(CancellationToken ct)
@@ -765,15 +773,21 @@ public sealed class Orchestrator : BackgroundService
 
         var bad = copies.Where(c => c.Status != TransferStatus.Finished).ToList();
         if (bad.Count == 0)
-            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Completed, req.Message, ct);
+        {
+            if (!await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Copying, RequestStatus.Completed, req.Message, ct))
+                _log.LogWarning("Job {JobId} request {RequestId} was no longer COPYING; its COMPLETED mark was not recorded.",
+                    req.JobId, req.RequestId);
+        }
         else
         {
             // The failure leads; the existing message follows and its warnings from finished copies (FinishCopyAsync) stay visible,
             // folded into one summary when everything would pass the Message column's length.
             var lead = $"{bad.Count} of {copies.Count} copy transfers failed: " + string.Join(" | ",
                 bad.Select(b => string.IsNullOrWhiteSpace(b.FailureReason) ? "no reason recorded" : b.FailureReason).Distinct());
-            await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Failed,
-                RequestMessage.WithFailureLead(lead, req.Message, RequestMessage.MaxLength), ct);
+            if (!await _repo.SetRequestStatusAsync(req.RequestPk, RequestStatus.Copying, RequestStatus.Failed,
+                    RequestMessage.WithFailureLead(lead, req.Message, RequestMessage.MaxLength), ct))
+                _log.LogWarning("Job {JobId} request {RequestId} was no longer COPYING; its FAILED mark after failed copies was not recorded.",
+                    req.JobId, req.RequestId);
         }
     }
 

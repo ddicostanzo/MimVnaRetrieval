@@ -1665,6 +1665,107 @@ public sealed class OrchestratorTests : IAsyncLifetime
             .Select(r => $"{r.Uid[Uid("").Length..]}|{r.Reason}|{r.Selected}|{r.Copy}"));
     }
 
+    // Issue #48: a request update applies only while the request has the status the pass read ---
+
+    /// <summary>Sets a request to CANCELLED, as a cancellation by another writer would. Synchronous: it runs inside a SQL command hook.</summary>
+    private void CancelRequestNow(long request)
+    {
+        using var cn = new Microsoft.Data.SqlClient.SqlConnection(_db.ConnectionString);
+        cn.Open();
+        using var cmd = new Microsoft.Data.SqlClient.SqlCommand(
+            $"UPDATE mvr.Request SET Status = 'CANCELLED', Message = N'Job cancelled.' WHERE RequestPk = {request}", cn);
+        Assert.Equal(1, cmd.ExecuteNonQuery());
+    }
+
+    [Theory]
+    [InlineData("retrieval failed", false)]
+    [InlineData("retrieval failed", true)]
+    [InlineData("retrieval cancelled", false)]
+    [InlineData("retrieval cancelled", true)]
+    [InlineData("selection", false)]
+    [InlineData("selection", true)]
+    [InlineData("copies finished", false)]
+    [InlineData("copies finished", true)]
+    [InlineData("copy failed", false)]
+    [InlineData("copy failed", true)]
+    public async Task A_request_update_applies_only_while_the_request_has_the_status_the_pass_read_or_its_refusal_is_logged(
+        string scenario, bool refused)
+    {
+        var job = await SelectingJobAsync();
+        long request;
+        bool selection = false, copying = false;
+        string expected, warning;
+        switch (scenario)
+        {
+            case "retrieval failed":
+                request = await PendingRequestAsync(job, "R-A", 2, Ref);
+                await RetrievalAsync(job, TransferStatus.Failed, request);
+                expected = RequestStatus.Failed;
+                warning = $"Job {job} request R-A was no longer PENDING; its FAILED mark after a failed retrieval was not recorded.";
+                break;
+            case "retrieval cancelled":
+                request = await PendingRequestAsync(job, "R-A", 2, Ref);
+                await RetrievalAsync(job, TransferStatus.Cancelled, request);
+                expected = RequestStatus.Cancelled;
+                warning = $"Job {job} request R-A was no longer PENDING; its CANCELLED mark after a cancelled retrieval was not recorded.";
+                break;
+            case "selection":
+                request = await PendingRequestAsync(job, "R-A", 2, Ref);
+                await RetrievedAsync(await RetrievalAsync(job, TransferStatus.Finished, request), "9.1", Ref);
+                selection = true;
+                expected = RequestStatus.Copying;
+                warning = $"Job {job} request R-A was no longer PENDING; its selection (COPYING) was not recorded and no copy was queued.";
+                break;
+            case "copies finished":
+            case "copy failed":
+                request = await CopyingRequestAsync(job, "R-A");
+                var finished = scenario == "copies finished";
+                await SeriesForCopyAsync(request,
+                    await _db.SeedTransferAsync(job, finished ? TransferStatus.Finished : TransferStatus.Failed, "COPY"), "9.1");
+                copying = true;
+                expected = finished ? RequestStatus.Completed : RequestStatus.Failed;
+                warning = finished
+                    ? $"Job {job} request R-A was no longer COPYING; its COMPLETED mark was not recorded."
+                    : $"Job {job} request R-A was no longer COPYING; its FAILED mark after failed copies was not recorded.";
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(scenario));
+        }
+        // Passes 5 and 7 make no MIM call, so the request is cancelled at the moment the engine's own connection (told apart by
+        // its application name) is about to send the request update.
+        var tag = "RequestGuardTest-" + Guid.NewGuid().ToString("N");
+        var engineRepo = new Repository(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:MimVna"] = new SqlConnectionStringBuilder(_db.ConnectionString) { ApplicationName = tag }.ConnectionString
+        }).Build());
+        using var hook = SqlCommandHook.OnBefore(tag, sql => refused && sql.Contains("UPDATE mvr.Request SET Status"), () => CancelRequestNow(request));
+        var engine = Engine(repo: engineRepo);
+
+        if (copying) await engine.CloseRequestsAsync(CancellationToken.None);
+        else await engine.RunSelectionAsync(CancellationToken.None);
+
+        var (status, message) = await RequestAsync(request);
+        var decisions = await _db.ScalarAsync<int>("SELECT COUNT(*) FROM mvr.RequestSeries WHERE RequestPk = @request", new { request });
+        var pendingCopies = await _db.ScalarAsync<int>(
+            "SELECT COUNT(*) FROM mvr.Transfer WHERE JobId = @job AND Kind = 'COPY' AND Status = 'PENDING'", new { job });
+        var seeded = copying ? 1 : 0;
+        if (refused)
+            Assert.Multiple(
+                () => Assert.True(hook.Fired, "the diagnostic hook never fired; the request was not cancelled before its update"),
+                () => Assert.Equal((RequestStatus.Cancelled, "Job cancelled."), (status, message)),
+                () => Assert.Equal(new[] { warning }, Warnings),
+                () => Assert.Equal(seeded, decisions),   // a refused selection stores no decisions
+                () => Assert.Equal(0, pendingCopies),    // and queues no copy
+                () => Assert.Empty(_log.At(LogLevel.Error)));
+        else
+            Assert.Multiple(
+                () => Assert.Equal(expected, status),
+                () => Assert.Empty(Warnings),
+                () => Assert.Equal(seeded + (selection ? 1 : 0), decisions),
+                () => Assert.Equal(selection ? 1 : 0, pendingCopies),
+                () => Assert.Empty(_log.At(LogLevel.Error)));
+    }
+
     // Issue #11: many warned copies of one request fold into one summary -------------------------
 
     /// <summary>
