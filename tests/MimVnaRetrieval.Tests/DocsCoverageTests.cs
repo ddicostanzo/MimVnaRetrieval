@@ -143,13 +143,15 @@ public class DocsCoverageTests
     private static readonly string[] ExpectedAuditEvents =
     {
         "JOB_ACCEPTED", "JOB_WARNING", "MIM_JOB_ID_CONFLICT", "JOB_CANCELLED", "TRANSFER_FAILED", "TRANSFER_STALLED", "COPY_SERIES_UNLISTED", "RECONCILED",
-        "RESUBMIT", "TRANSFER_REJECTED", "SUBMIT_UNCERTAIN", "CANCEL_REQUESTED", "JOB_COMPLETED", "JOB_COMPLETED_WITH_ISSUES"
+        "REVIEW_RELEASED", "RESUBMIT", "TRANSFER_REJECTED", "SUBMIT_UNCERTAIN", "CANCEL_REQUESTED", "JOB_COMPLETED", "JOB_COMPLETED_WITH_ISSUES"
     };
 
     [Fact]
     public void Test4_audit_events_scanned_from_source_match_the_expected_list_and_are_table_cells_in_security()
     {
         var code = Directory.GetFiles(Path.Combine(Root, "src", "MimVnaRetrieval"), "*.cs").Select(f => StripComments(File.ReadAllText(f))).ToList();
+        // The guarded operator release is implemented in SQL and writes its own audit row.
+        code.Add(File.ReadAllText(Path.Combine(Root, "sql", "003_transfer_recovery.sql")));
         var scanned = new List<string>();
 
         // (a) literals passed as the event type (third argument) of AuditAsync

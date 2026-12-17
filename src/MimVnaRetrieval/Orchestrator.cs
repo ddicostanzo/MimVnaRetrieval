@@ -15,18 +15,15 @@ namespace MimVnaRetrieval;
 ///   6. submit pending copy transfers (staging list to destination), limited by MaxConcurrentCopies;
 ///   7. close requests whose copy transfers are all terminal;
 ///   8. close jobs with no open requests or active transfers, then write result files.
-/// Reconciliation looks at MIM's recent activity for jobs created by the API rule. A MIM job is adopted (the transfer
-/// becomes SUBMITTED) only if every series it lists fits the transfer, it is not attached to another transfer, and no
-/// other UNKNOWN transfer fits it. If a job might be this transfer's but cannot be attributed yet (possible &gt; 0),
-/// the transfer is held, never resubmitted, and FAILED for manual review once it is older than the stall limit.
-/// Only when nothing fits, and the transfer is older than ReconcileGraceMinutes, is it requeued for resubmission,
-/// up to MaxSubmitAttempts submissions, after which it is FAILED.
+/// A missing acknowledgement never authorizes resubmission. After a fixed grace period an UNKNOWN transfer
+/// requires manual review unless the exclusive COPY policy can establish exact coverage. Review blocks subsequent
+/// overlapping claims even after the job closes. Normal acknowledged IDs are always polled.
 /// </summary>
 public sealed class Orchestrator : BackgroundService
 {
-    private const string ApiRulePrefix = "MIM Assistant API Rule Transfer";
     private static readonly string[] AllMimStatuses =
-        { "WAITING", "RUNNING", "STUDY_ARCHIVE_WAIT", "RETRY_ON_FAIL", "FINISHED", "FAILED", "CANT_RETRY", "REJECTED", "CANCELLED" };
+        { "WAITING", "RUNNING", "STUDY_ARCHIVE_WAIT", "RETRY_ON_FAIL", "FINISHED", "FAILED", "CANT_RETRY",
+          "REJECTED", "CANCELLED", "UNKNOWN", "SHUTDOWN" };
     private static readonly HashSet<string> MimFailed = new(StringComparer.OrdinalIgnoreCase) { "FAILED", "CANT_RETRY", "REJECTED", "CANCELLED" };
 
     private readonly ServiceOptions _opt;
@@ -118,15 +115,14 @@ public sealed class Orchestrator : BackgroundService
         Marked,
         /// <summary>The row was no longer UNKNOWN under this claim (a stale writer); nothing was written.</summary>
         Refused,
-        /// <summary>Another transfer already tracks the first job ID; the transfer was failed for manual review.</summary>
+        /// <summary>Another transfer already tracks a job ID; the transfer was failed for manual review.</summary>
         Conflict
     }
 
     /// <summary>
     /// UNKNOWN -> SUBMITTED with the given MIM job IDs. With <paramref name="reconciledDetail"/> (an adoption by
     /// reconciliation) the mark and a RECONCILED audit event are written in one transaction. If MIM returned a job ID that
-    /// another transfer already tracks (unique index), the transfer is failed for manual review rather than left UNKNOWN,
-    /// where it could eventually be resubmitted: the FAILED mark commits first and MIM_JOB_ID_CONFLICT is audited after it.
+    /// another transfer already tracks, the transfer is failed for manual review. The FAILED mark commits first and MIM_JOB_ID_CONFLICT is audited after it.
     /// </summary>
     private async Task<SubmitMark> MarkSubmittedOrFlagConflictAsync(TransferRecord t, IReadOnlyList<string> jobIds, string? reconciledDetail,
         CancellationToken ct)
@@ -144,7 +140,9 @@ public sealed class Orchestrator : BackgroundService
         }
         catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
         {
-            var why = $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM.";
+            var why = jobIds.Count == 1
+                ? $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM."
+                : "A MIM job ID in the split submission is already tracked. Verify in MIM before releasing overlapping transfers.";
             if (await _repo.FailConflictingTransferThenAuditAsync(t.JobId, t.TransferId, t.ClaimToken, why, ct))
                 _log.LogError("Job {JobId}: transfer {TransferId}: {Why}", t.JobId, t.TransferId, why);
             else
@@ -216,7 +214,8 @@ public sealed class Orchestrator : BackgroundService
             foreach (var id in ids)
             {
                 var h = await _mim.GetJobHistoryAsync(id, ct);
-                if (h is null) missing = true; else histories.Add(h);
+                if (h is null || !string.Equals(h.JobId, id, StringComparison.OrdinalIgnoreCase)) missing = true;
+                else histories.Add(h);
             }
         }
         catch (Exception ex) when (IsTransient(ex, ct))
@@ -231,7 +230,7 @@ public sealed class Orchestrator : BackgroundService
 
         if (missing)
         {
-            if (age > stall && !await _repo.MarkTerminalAsync(t.TransferId, t.ClaimToken, TransferStatus.Failed, null, null, "MIM job history not found.", ct))
+            if (age > stall && !await _repo.FailStalledTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, "MIM job history not found.", ct))
                 _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for its missing MIM job history was not recorded on it.",
                     t.JobId, t.TransferId);
             return;
@@ -393,160 +392,80 @@ public sealed class Orchestrator : BackgroundService
 
     // 3 ----------------------------------------------------------------------------------------
     /// <summary>
-    /// Pass 3: settles UNKNOWN transfers (sent, outcome uncertain). Queries MIM's recent activity once for all statuses,
-    /// starting 2 minutes before the oldest submission, keeping jobs whose rule name starts with "MIM Assistant API Rule
-    /// Transfer". For each transfer: adopt matching MIM job(s) (SUBMITTED, audited RECONCILED); otherwise do nothing until the
-    /// transfer is older than ReconcileGraceMinutes; then, if a possible match exists (possible &gt; 0), hold and FAIL only after the
-    /// stall limit; if nothing fits, requeue for resubmission while Attempts is below MaxSubmitAttempts, else FAIL.
-    /// An adoption, a FAIL or a requeue here is written with its audit event (RECONCILED, TRANSFER_FAILED, RESUBMIT) in one
-    /// transaction, so a failure part-way leaves the transfer UNKNOWN. Each applies only under the claim the pass read; a
-    /// refused one (another writer settled or claimed the row) writes nothing and logs a warning naming what was not
-    /// recorded. If MIM cannot be queried the whole pass is deferred.
+    /// Pass 3: at the SQL-clock deadline settle each claim once. Shared endpoints, legacy claims, retrievals and
+    /// moves never use remote activity as ownership evidence. A failed or ambiguous scan goes to review on the
+    /// same pass. No path here schedules a POST.
     /// </summary>
     /// <param name="ct">Cancels the database and MIM calls.</param>
     internal async Task ReconcileUnknownAsync(CancellationToken ct)
     {
-        var unknown = await _repo.GetTransfersByStatusAsync(TransferStatus.Unknown, ct);
-        if (unknown.Count == 0) return;
+        var due = await _repo.GetDueUnknownTransfersAsync(_opt.ReconcileGraceMinutes, ct);
+        if (due.Count == 0) return;
 
-        var since = unknown.Min(t => t.SubmittedAt ?? DateTimeOffset.Now).AddMinutes(-2);
-        var recent = new Dictionary<string, MimJobHistory>(StringComparer.OrdinalIgnoreCase);
+        var eligible = due.Where(t => _opt.ExclusiveApiSubmitter && t.Kind == "COPY" && t.ClaimToken.HasValue &&
+            t.SubmittedAt.HasValue && t.ReconcileAt.HasValue && t.RecoveryKey == _mim.RecoveryKey).ToList();
+        foreach (var t in due.Except(eligible))
+            await IsolateAsync($"Reviewing transfer {t.TransferId}", () => RequireReviewAsync(t, ct), ct);
+
+        if (eligible.Count == 0) return;
+        // One bounded scan per tick. Never decide from a partial scan or let a MIM outage hold the queue open.
+        var since = eligible.Min(t => t.SubmittedAt!.Value);
+        var activity = new List<MimJobHistory>();
+        using var scan = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        scan.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
             foreach (var status in AllMimStatuses)
-                foreach (var h in await _mim.GetRecentActivityAsync(status, since, ct))
-                    if (h.JobId is not null && (h.RuleName ?? "").StartsWith(ApiRulePrefix, StringComparison.OrdinalIgnoreCase))
-                        recent.TryAdd(h.JobId, h);
+                activity.AddRange(await _mim.GetRecentActivityAsync(status, since, scan.Token));
         }
-        catch (Exception ex) when (IsTransient(ex, ct))
+        catch (Exception ex) when (!ct.IsCancellationRequested && (IsTransient(ex, ct) || ex is OperationCanceledException))
         {
-            _log.LogWarning(ex, "Could not query recent activity; reconciliation deferred.");
-            return;
+            activity.Clear();
+            _log.LogWarning("Incomplete MIM activity scan. Uncertain copies require manual review.");
         }
 
-        foreach (var t in unknown)
-            await IsolateAsync($"Reconciling transfer {t.TransferId}", () => ReconcileOneAsync(t, recent, unknown, ct), ct);
+        foreach (var t in eligible)
+            await IsolateAsync($"Reconciling transfer {t.TransferId}", () => RecoverCopyAsync(t, activity, ct), ct);
     }
 
-    private async Task ReconcileOneAsync(TransferRecord t, Dictionary<string, MimJobHistory> recent, IReadOnlyList<TransferRecord> unknown, CancellationToken ct)
-    {
-        var (matches, possible) = await FindMatchingMimJobsAsync(t, recent.Values, unknown, ct);
-        if (matches.Count > 0)
-        {
-            var ids = matches.Select(m => m.JobId!).ToList();
-            foreach (var id in ids) recent.Remove(id);
-            await MarkSubmittedOrFlagConflictAsync(t, ids, $"Adopted MIM job(s) {string.Join(", ", ids)} after an uncertain submission.", ct);
-            return;
-        }
-
-        var age = DateTimeOffset.Now - (t.SubmittedAt ?? DateTimeOffset.Now);
-        if (age < TimeSpan.FromMinutes(_opt.ReconcileGraceMinutes)) return;
-
-        if (possible > 0)
-        {
-            // A MIM job that could be ours exists but cannot be attributed yet (no series listed, or several
-            // UNKNOWN transfers fit it). Resubmitting could duplicate it, so wait; give up to manual review
-            // after the stall limit.
-            var stall = TimeSpan.FromMinutes(t.Kind == "RETRIEVE" ? _opt.RetrievalStallMinutes : _opt.CopyStallMinutes);
-            if (age > stall)
-            {
-                var why = $"{possible} unattributed MIM job(s) could belong to this transfer; not resubmitted. Verify in MIM.";
-                if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, why, ct))
-                    _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a transfer held for unattributed MIM jobs was not recorded on it.",
-                        t.JobId, t.TransferId);
-            }
-            return;
-        }
-
-        if (t.Attempts < _opt.MaxSubmitAttempts)
-        {
-            if (!await _repo.RequeueWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, DateTimeOffset.Now,
-                    "No MIM job found after an uncertain submission; resubmitting.",
-                    $"Attempt {t.Attempts} produced no MIM job within {_opt.ReconcileGraceMinutes} min.", ct))
-                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; the resubmission after no MIM job was found was not scheduled.",
-                    t.JobId, t.TransferId);
-        }
-        else
-        {
-            var reason = $"Submission outcome unknown after {t.Attempts} attempts; no matching MIM job found. Check the MIM Assistant service log.";
-            if (!await _repo.FailTransferWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, null, null, reason, ct))
-                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer in flight under this claim; the FAILED mark for a transfer out of submit attempts was not recorded on it.",
-                    t.JobId, t.TransferId);
-        }
-    }
-
-    /// <summary>
-    /// Returns the MIM jobs that are provably this transfer's: every listed series fits the transfer
-    /// (retrieve: patient, source AE, modality and study date inside the window; copy: UIDs are a subset of
-    /// the expected UIDs), and no other UNKNOWN transfer fits the same job. One submission can produce several
-    /// MIM jobs, so all of them are returned; if any fitting job is contested, none are. <c>possible</c> counts
-    /// jobs that might be ours but cannot be attributed yet (still active with no series listed). A finished or
-    /// failed job with no series is not counted: it moved nothing, so it must not block a resubmission.
-    /// </summary>
-    private async Task<(List<MimJobHistory> Matches, int Possible)> FindMatchingMimJobsAsync(
-        TransferRecord t, IEnumerable<MimJobHistory> candidates, IReadOnlyList<TransferRecord> allUnknown, CancellationToken ct)
+    private async Task RecoverCopyAsync(TransferRecord t, IReadOnlyList<MimJobHistory> activity, CancellationToken ct)
     {
         var job = await JobAsync(t.JobId, ct);
-        if (job is null) return (new List<MimJobHistory>(), 0);
-        var earliest = (t.SubmittedAt ?? DateTimeOffset.Now).AddMinutes(-5); // tolerate SQL/MIM clock skew
-
-        var expected = new Dictionary<long, HashSet<string>>();
-        async Task<HashSet<string>> ExpectedAsync(TransferRecord x)
+        if (job is not null && activity.Count > 0)
         {
-            if (!expected.TryGetValue(x.TransferId, out var set))
-                expected[x.TransferId] = set = (await _repo.GetCopySeriesAsync(x.TransferId, ct))
-                    .Select(r => r.SeriesInstanceUid).ToHashSet(StringComparer.Ordinal);
-            return set;
-        }
-
-        async Task<bool?> FitsAsync(TransferRecord x, MimJobHistory h)   // true = fits, false = no, null = undecidable
-        {
-            var series = h.Series ?? new();
-            if (x.Kind == "RETRIEVE")
+            var rows = await _repo.GetCopySeriesAsync(t.TransferId, ct);
+            var ids = CopyRecovery.Match(t, job, rows, activity, _mim.ReceiptWindow);
+            if (ids.Count > 0)
             {
-                if (!string.Equals(h.PatientId?.Trim(), x.Mrn, StringComparison.OrdinalIgnoreCase)) return false;
-                var xJob = await JobAsync(x.JobId, ct);
-                var sourceAe = xJob is null ? null : JsonSerializer.Deserialize<DataLocation>(xJob.SourceLocationJson, MimJson.Options)?.AeTitle;
-                if (sourceAe is null || !string.Equals(h.SourceIdentifier?.AeTitle, sourceAe, StringComparison.OrdinalIgnoreCase)) return false;
-                if (series.Count == 0) return null;
-                return series.All(s =>
-                {
-                    var d = MimTime.DatePart(SeriesFields.Get(s, "StudyDateTime"));
-                    return d is not null && d >= x.WindowStart && d <= x.WindowEnd &&
-                           string.Equals(SeriesFields.Get(s, "Modality"), x.Modality, StringComparison.OrdinalIgnoreCase);
-                });
+                foreach (var id in ids)
+                    if (await _repo.IsMimJobIdKnownAsync(id, ct))
+                    {
+                        await RequireReviewAsync(t, ct);
+                        return;
+                    }
+
+                var mark = await MarkSubmittedOrFlagConflictAsync(t, ids,
+                    $"Exclusive COPY. Exact series coverage across {ids.Count} finished MIM job(s).", ct);
+                if (mark != SubmitMark.Refused) return;
+                // A concurrent cancellation or another overlapping claim can also refuse an adoption.
+                // Close only if the same UNKNOWN claim still exists.
+                if (await _repo.RequireReviewAsync(t.JobId, t.TransferId, t.ClaimToken, ct))
+                    _log.LogError("Job {JobId}: transfer {TransferId} requires manual review after refused adoption.", t.JobId, t.TransferId);
+                return;
             }
-            var exp = await ExpectedAsync(x);
-            if (exp.Count == 0) return false;
-            if (series.Count == 0) return null;
-            var uids = series.Select(s => SeriesFields.Get(s, "SeriesInstanceUID")).Where(u => u is not null).ToList();
-            return uids.Count > 0 && uids.All(u => exp.Contains(u!));
         }
-
-        var fits = new List<MimJobHistory>();
-        int possible = 0;
-        foreach (var h in candidates)
-        {
-            if (!MimTime.TryParse(h.ReceivedTime, out var received) || received < earliest) continue;
-            if (await _repo.IsMimJobIdKnownAsync(h.JobId!, ct)) continue;
-            var f = await FitsAsync(t, h);
-            if (f == true) fits.Add(h);
-            else if (f is null && !IsTerminalMimStatus(h.Status)) possible++;
-        }
-
-        if (fits.Count == 0) return (fits, possible);
-
-        // Refuse if another UNKNOWN transfer of the same kind would also accept any of these jobs (e.g. adjacent windows).
-        foreach (var fit in fits)
-            foreach (var other in allUnknown)
-                if (other.TransferId != t.TransferId && other.Kind == t.Kind && await FitsAsync(other, fit) == true)
-                    return (new List<MimJobHistory>(), possible + fits.Count);
-
-        return (fits, 0);
+        await RequireReviewAsync(t, ct);
     }
 
-    private static bool IsTerminalMimStatus(string? status) =>
-        string.Equals(status, "FINISHED", StringComparison.OrdinalIgnoreCase) || MimFailed.Contains(status ?? "");
+    private async Task RequireReviewAsync(TransferRecord t, CancellationToken ct)
+    {
+        if (await _repo.RequireReviewAsync(t.JobId, t.TransferId, t.ClaimToken, ct))
+            _log.LogError("Job {JobId}: transfer {TransferId} requires manual review in MIM. Overlapping submissions blocked.",
+                t.JobId, t.TransferId);
+        else
+            _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; manual review was not recorded.",
+                t.JobId, t.TransferId);
+    }
 
     // 4 & 6 ------------------------------------------------------------------------------------
     /// <summary>
@@ -558,7 +477,7 @@ public sealed class Orchestrator : BackgroundService
     /// FAILED; Rejected, FAILED; Uncertain, left UNKNOWN for reconciliation; NotSent (token or throttling problem), the transfer
     /// is put back without using an attempt and both submit passes pause for 5 minutes. Does nothing while paused.
     /// The FAILED mark of a rejection or of a job ID conflict commits before its audit event (TRANSFER_REJECTED,
-    /// MIM_JOB_ID_CONFLICT) and is never rolled back: MIM has answered, and a transfer left UNKNOWN could be submitted again.
+    /// MIM_JOB_ID_CONFLICT) and is never rolled back if that audit fails.
     /// The updates after the POST are guarded by the claim. When MIM accepted, rejected or answered NO_SERIES, or the POST
     /// was not sent, and the update is refused (the row passed to another claim), nothing changes and a warning names the
     /// MIM job ID or error code. A refused revert after NotSent still pauses submissions.
@@ -591,10 +510,11 @@ public sealed class Orchestrator : BackgroundService
             }
 
             // Compare-and-swap claim: if another instance (or a cancel) got here first, do not POST.
-            var claim = await _repo.BeginSubmitAsync(t.TransferId, ct);
+            var claim = await _repo.BeginSubmitAsync(t.TransferId, ct, _opt.ReconcileGraceMinutes,
+                _opt.ExclusiveApiSubmitter ? _mim.RecoveryKey : null);
             if (claim is null)
             {
-                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer PENDING when claimed; skipped.", t.JobId, t.TransferId);
+                _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer eligible or overlapped another transfer when claimed; skipped.", t.JobId, t.TransferId);
                 continue;
             }
             t.ClaimToken = claim;
@@ -645,8 +565,8 @@ public sealed class Orchestrator : BackgroundService
                     // The staging list may still be indexing series that just arrived from the VNA.
                     if (attempt < _opt.MaxSubmitAttempts)
                     {
-                        if (!await _repo.RequeueAsync(t.TransferId, t.ClaimToken, DateTimeOffset.Now.AddMinutes(_opt.CopyNoSeriesRetryMinutes),
-                                "Series not yet found in the staging list; retrying.", ct))
+                        if (!await _repo.RequeueWithAuditAsync(t.JobId, t.TransferId, t.ClaimToken, DateTimeOffset.Now.AddMinutes(_opt.CopyNoSeriesRetryMinutes),
+                                "Series not yet found in the staging list; retrying.", "Explicit NO_SERIES response. Retry scheduled.", ct))
                             _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer UNKNOWN under this claim; the retry after MIM's answer ({Code}) was not scheduled.",
                                 t.JobId, t.TransferId, result.ErrorCode);
                     }

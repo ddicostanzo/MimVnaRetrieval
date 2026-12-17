@@ -65,7 +65,7 @@ A request is one row of your file. The `status` column of `requests.csv` holds o
 | `NO_MATCH` | No series were left in the window after your filters. | Check the MRN, the modality, the dates and your `study_description_contains` text. See the [FAQ](faq.md#no-studies-were-found). |
 | `REVIEW_REQUIRED` | The service would not decide on its own, and copied nothing for this request. | Read `message`, and see [why a request needs review](faq.md#why-a-request-needs-review). |
 | `FAILED` | A retrieval or a copy failed. | Read `message`. Ask your administrator to look at it. See the [FAQ](faq.md#a-request-failed). |
-| `CANCELLED` | The job was cancelled before this request finished. Series already sent to MIM (`copy_status` `SUBMITTED`) may still arrive in your destination. | Submit the rows again if you still need them. |
+| `CANCELLED` | The job was cancelled before this request finished. Series already sent to MIM (`copy_status` `SUBMITTED`) may still arrive in your destination. | Ask your administrator to verify what arrived before submitting the rows again. |
 
 ## Selection reasons
 
