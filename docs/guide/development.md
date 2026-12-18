@@ -25,7 +25,7 @@ is built and kept in step with the code, and how to release. For what the code d
 | `tools/DocsBuilder` | The generator that turns Markdown into the two offline sites, with Markdig. Not shipped with the service. |
 | `tests/DocsBuilder.Tests` | Tests of the generator. |
 | `tests/deploy` | Pester tests of the install helpers (`MimVnaInstall.Tests.ps1`). |
-| `sql` | `001_create_schema.sql` (baseline), `002_hardening.sql` and `003_transfer_recovery.sql` (migrations). |
+| `sql` | `001_create_schema.sql` (baseline), `002_hardening.sql`, `003_transfer_recovery.sql` and `004_attempt_ledger.sql` (migrations). |
 | `deploy` | `install-service.ps1` and its helper module `MimVnaInstall.psm1`. Both must stay ASCII. |
 | `docs/guide` | The guide pages (Markdown) and `site.json`, the manifest of pages and copied files. |
 | `docs/branding`, `docs/vendor/mermaid` | Vendored branding (OSU BUX subset) and a pinned Mermaid build. |

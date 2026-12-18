@@ -151,7 +151,7 @@ public class DocsCoverageTests
     {
         var code = Directory.GetFiles(Path.Combine(Root, "src", "MimVnaRetrieval"), "*.cs").Select(f => StripComments(File.ReadAllText(f))).ToList();
         // The guarded operator release is implemented in SQL and writes its own audit row.
-        code.Add(File.ReadAllText(Path.Combine(Root, "sql", "003_transfer_recovery.sql")));
+        code.AddRange(Directory.GetFiles(Path.Combine(Root, "sql"), "*.sql").Select(File.ReadAllText));
         var scanned = new List<string>();
 
         // (a) literals passed as the event type (third argument) of AuditAsync
