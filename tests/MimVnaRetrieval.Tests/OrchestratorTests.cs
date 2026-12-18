@@ -13,7 +13,7 @@ namespace MimVnaRetrieval.Tests;
 /// Each test gets its own database because an engine pass processes every row in it.
 /// All identifiers are synthetic.
 /// </summary>
-public sealed class OrchestratorTests : IAsyncLifetime
+public sealed partial class OrchestratorTests : IAsyncLifetime
 {
     private const string Rule = "MIM Assistant API Rule Transfer (test)";
     private readonly LocalDbFixture _db = new();
@@ -114,7 +114,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
     private async Task<long> UnknownRetrievalAsync(long jobId, int minutesAgo, int attempts = 1)
     {
         var id = await _db.SeedTransferAsync(jobId, TransferStatus.Unknown);
-        await _db.ExecAsync(@"UPDATE mvr.Transfer SET Mrn = 'TEST0001', Modality = 'MR', WindowStart = '2016-01-01', WindowEnd = '2016-03-01',
+        await _db.ExecAsync(@"UPDATE mvr.Transfer SET Mrn = 'SYNTH0001', Modality = 'MR', WindowStart = '2016-01-01', WindowEnd = '2016-03-01',
             Attempts = @attempts, SubmittedAt = DATEADD(MINUTE, -@minutesAgo, SYSDATETIMEOFFSET()) WHERE TransferId = @id",
             new { attempts, minutesAgo, id });
         return id;
@@ -125,11 +125,11 @@ public sealed class OrchestratorTests : IAsyncLifetime
         jobId,
         ruleName = Rule,
         status,
-        patientId = "TEST0001",
+        patientId = "SYNTH0001",
         receivedTime = MimTime.Format(DateTimeOffset.Now.AddMinutes(-minutesAgo)),
         sourceIdentifier = new { aeTitle = "SRCAE" },
         series = withSeries
-            ? new[] { new Dictionary<string, string> { ["SeriesInstanceUID"] = "1.2.3." + jobId, ["StudyDateTime"] = "2016-02-01T10:00:00.000-0500", ["Modality"] = "MR" } }
+            ? new[] { new Dictionary<string, string> { ["SeriesInstanceUID"] = Uid("7.1"), ["StudyDateTime"] = "2016-02-01T10:00:00.000-0500", ["Modality"] = "MR" } }
             : Array.Empty<Dictionary<string, string>>()
     };
 
@@ -423,76 +423,36 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_FAILED"));
     }
 
-    [Fact]
-    public async Task A_failed_audit_leaves_a_transfer_held_past_the_stall_limit_unknown()
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(3, false)]
+    public async Task A_failed_review_audit_leaves_the_claim_unknown_and_never_schedules_a_replay(int attempts, bool foreignJob)
     {
-        // An active MIM job with no series listed could be this transfer's, so it is held, then failed past the stall limit.
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 300);
-        _mim.RecentActivity["RUNNING"] = new[] { History("J-P", "RUNNING", withSeries: false, minutesAgo: 299) };
+        var job = await _db.SeedJobAsync();
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts);
+        if (foreignJob) _mim.RecentActivity["RUNNING"] = [History("J-P", "RUNNING", withSeries: false)];
         await FailAuditAsync("TRANSFER_FAILED");
         var engine = Engine();
 
         await engine.ReconcileUnknownAsync(CancellationToken.None);
-
         var rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Unknown, rec.Status);
+        Assert.False(rec.NeedsReview);
         Assert.Null(rec.FailureReason);
 
         await AllowAuditAsync();
         await engine.ReconcileUnknownAsync(CancellationToken.None);
+        await engine.SubmitPendingAsync("RETRIEVE", 5, CancellationToken.None);
 
         rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Failed, rec.Status);
-        Assert.StartsWith("1 unattributed MIM job(s) could belong to this transfer", rec.FailureReason);
-        Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
-    }
-
-    [Fact]
-    public async Task A_failed_audit_leaves_a_transfer_due_for_resubmission_unknown()
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
-        await FailAuditAsync("RESUBMIT");
-        var engine = Engine();
-
-        await engine.ReconcileUnknownAsync(CancellationToken.None);
-
-        var rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Unknown, rec.Status);
-        Assert.Null(rec.FailureReason);
-
-        await AllowAuditAsync();
-        await engine.ReconcileUnknownAsync(CancellationToken.None);
-
-        rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Pending, rec.Status);
-        Assert.Equal("No MIM job found after an uncertain submission; resubmitting.", rec.FailureReason);
-        Assert.Equal("Attempt 1 produced no MIM job within 10 min.", await AuditDetailsAsync(t, "RESUBMIT"));
-    }
-
-    [Fact]
-    public async Task A_failed_audit_leaves_a_transfer_out_of_attempts_unknown()
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 3); // MaxSubmitAttempts is 3 by default
-        await FailAuditAsync("TRANSFER_FAILED");
-        var engine = Engine();
-
-        await engine.ReconcileUnknownAsync(CancellationToken.None);
-
-        var rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Unknown, rec.Status);
-        Assert.Null(rec.FailureReason);
-
-        await AllowAuditAsync();
-        await engine.ReconcileUnknownAsync(CancellationToken.None);
-
-        rec = await _db.GetTransferRecordAsync(t);
-        Assert.Equal(TransferStatus.Failed, rec.Status);
-        Assert.StartsWith("Submission outcome unknown after 3 attempts", rec.FailureReason);
+        Assert.True(rec.NeedsReview);
+        Assert.Equal(attempts, rec.Attempts);
+        Assert.StartsWith("Submission outcome unknown.", rec.FailureReason);
         Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
         Assert.Equal("", await AuditDetailsAsync(t, "RESUBMIT"));
+        Assert.Equal(0, _mim.PostCount);
     }
 
     // Issue #27: the five state changes that wrote their audit event as a separate call -----------------------------
@@ -510,9 +470,9 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(1, cmd.ExecuteNonQuery());
     }
 
-    /// <summary>Makes a transfer's submission 15 minutes old: past the reconciliation grace period, so a row still UNKNOWN would be resubmitted.</summary>
+    /// <summary>Makes a transfer's submission 15 minutes old: past the reconciliation grace period.</summary>
     private Task AgeSubmissionAsync(long t) =>
-        _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -15, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
+        _db.ExecAsync("UPDATE mvr.Transfer SET SubmittedAt = DATEADD(MINUTE, -15, SYSDATETIMEOFFSET()), ReconcileAt = DATEADD(MINUTE, -5, SYSDATETIMEOFFSET()) WHERE TransferId = @t", new { t });
 
     /// <summary>A job's own audit events (no transfer) as "TYPE:detail", in order, joined by '|'; empty for none.</summary>
     private Task<string> JobAuditAsync(long job) => _db.ScalarAsync<string>(
@@ -646,6 +606,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await Engine().SubmitPendingAsync("COPY", 5, CancellationToken.None);
 
         var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal("Explicit NO_SERIES response. Retry scheduled.", await AuditDetailsAsync(t, "RESUBMIT"));
         Assert.Multiple(
             () => Assert.Equal(TransferStatus.Pending, rec.Status),
             () => Assert.Equal(1, rec.Attempts),
@@ -766,7 +727,7 @@ public sealed class OrchestratorTests : IAsyncLifetime
         await StallAsync(t);
         AnswerHistory("J-M", t, refused, HttpStatusCode.NotFound, "");
 
-        await PollAndCheckAsync(t, refused, TransferStatus.Failed, null,
+        await PollAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_STALLED",
             $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for its missing MIM job history was not recorded on it.");
     }
 
@@ -930,78 +891,49 @@ public sealed class OrchestratorTests : IAsyncLifetime
                 () => Assert.Equal(new[] { $"Job {job}: copy transfer {t} finished; {rec.FailureReason}" }, Warnings));
     }
 
-    // Issue #42: the three settling updates of the reconciliation pass and the submit pass's revert, applied and refused.
-
-    /// <summary>
-    /// Runs one reconciliation pass and checks its outcome. When <paramref name="refused"/>, the row passes to another claim
-    /// once the pass has read its list of UNKNOWN transfers. Applied: the transfer is <paramref name="applied"/>, the
-    /// <paramref name="auditType"/> event was written, and nothing was logged. Refused: the transfer is still UNKNOWN with no
-    /// reason and no <paramref name="auditType"/> event, and the only warning is <paramref name="warning"/>.
-    /// </summary>
-    private async Task ReconcileAndCheckAsync(long t, bool refused, string applied, string auditType, string warning)
+    // The review mark must not overtake a concurrent acknowledgement, even under the same claim.
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("new claim")]
+    [InlineData("accepted")]
+    public async Task Review_is_guarded_by_both_status_and_claim(string race)
     {
-        var taken = false;
-        if (refused)
-            _mim.BeforeRecentActivity = () =>
+        var job = await _db.SeedJobAsync();
+        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
+        var tag = "Review-" + Guid.NewGuid().ToString("N");
+        var repo = new Repository(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:MimVna"] = new SqlConnectionStringBuilder(_db.ConnectionString) { ApplicationName = tag }.ConnectionString
+        }).Build());
+        using var hook = SqlCommandHook.OnBefore(tag, sql => sql.Contains("NeedsReview = 1, FailureReason"), () =>
+        {
+            if (race == "new claim") TakeClaim(t);
+            if (race == "accepted")
             {
-                if (taken) return;
-                TakeClaim(t);
-                taken = true;
-            };
+                using var cn = new SqlConnection(_db.ConnectionString);
+                cn.Open();
+                using var cmd = new SqlCommand($"UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = 'accepted' WHERE TransferId = {t}", cn);
+                Assert.Equal(1, cmd.ExecuteNonQuery());
+            }
+        });
 
-        await Engine().ReconcileUnknownAsync(CancellationToken.None);
-
+        await Engine(repo: repo).ReconcileUnknownAsync(CancellationToken.None);
+        Assert.True(hook.Fired);
         var rec = await _db.GetTransferRecordAsync(t);
-        var audit = await AuditDetailsAsync(t, auditType);
-        if (refused)
-            Assert.Multiple(
-                () => Assert.True(taken, "the claim was never taken"),
-                () => Assert.Equal(TransferStatus.Unknown, rec.Status),
-                () => Assert.Null(rec.FailureReason),
-                () => Assert.Equal("", audit),
-                () => Assert.Equal(new[] { warning }, Warnings));
+        Assert.Equal(race == "unchanged", rec.NeedsReview);
+        if (race == "unchanged")
+        {
+            Assert.Equal(TransferStatus.Failed, rec.Status);
+            Assert.Equal(rec.FailureReason, await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+            Assert.Empty(Warnings);
+        }
         else
-            Assert.Multiple(
-                () => Assert.Equal(applied, rec.Status),
-                () => Assert.NotEqual("", audit),
-                () => Assert.Empty(Warnings));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_transfer_held_past_the_stall_limit_fails_or_its_refused_mark_is_logged(bool refused)
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 300);
-        _mim.RecentActivity["RUNNING"] = new[] { History("J-P", "RUNNING", withSeries: false, minutesAgo: 299) };
-
-        await ReconcileAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
-            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a transfer held for unattributed MIM jobs was not recorded on it.");
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_transfer_due_for_resubmission_is_requeued_or_its_refused_requeue_is_logged(bool refused)
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
-
-        await ReconcileAndCheckAsync(t, refused, TransferStatus.Pending, "RESUBMIT",
-            $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; the resubmission after no MIM job was found was not scheduled.");
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_transfer_out_of_attempts_fails_or_its_refused_mark_is_logged(bool refused)
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 3); // MaxSubmitAttempts is 3 by default
-
-        await ReconcileAndCheckAsync(t, refused, TransferStatus.Failed, "TRANSFER_FAILED",
-            $"Job {job}: transfer {t} was no longer in flight under this claim; the FAILED mark for a transfer out of submit attempts was not recorded on it.");
+        {
+            Assert.Equal(race == "accepted" ? TransferStatus.Submitted : TransferStatus.Unknown, rec.Status);
+            Assert.Null(rec.FailureReason);
+            Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+            Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; manual review was not recorded." }, Warnings);
+        }
     }
 
     [Theory]
@@ -1131,55 +1063,53 @@ public sealed class OrchestratorTests : IAsyncLifetime
             () => Assert.Empty(_log.At(LogLevel.Error)));   // the error line says the transfer was failed, which did not happen
     }
 
-    // RECONCILED: the adoption and its audit event are written together.
-
+    // RECONCILED: the adoption and all ID reservations roll back with the audit row.
     [Fact]
     public async Task A_failed_audit_leaves_an_adoptable_transfer_unknown_and_the_next_pass_adopts_it()
     {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
-        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true) };
+        var (engine, t) = await LostCopyAsync();
+        _mim.RecentActivity["FINISHED"] = [CopyActivity(IdA, "9.1", "9.2")];
         await FailAuditAsync("RECONCILED");
-        var engine = Engine();
 
         await engine.ReconcileUnknownAsync(CancellationToken.None);
 
         var rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Unknown, rec.Status);
         Assert.Null(rec.MimJobId);
+        Assert.False(await _db.CreateRepository().IsMimJobIdKnownAsync(IdA, CancellationToken.None));
 
         await AllowAuditAsync();
         await engine.ReconcileUnknownAsync(CancellationToken.None);
 
         rec = await _db.GetTransferRecordAsync(t);
         Assert.Equal(TransferStatus.Submitted, rec.Status);
-        Assert.Equal("J-A", rec.MimJobId);
-        Assert.Equal("Adopted MIM job(s) J-A after an uncertain submission.", await AuditDetailsAsync(t, "RECONCILED"));
-        Assert.Equal(0, _mim.PostCount);
+        Assert.Equal(IdA, rec.MimJobId);
+        Assert.Equal("Exclusive COPY. Exact series coverage across 1 finished MIM job(s).", await AuditDetailsAsync(t, "RECONCILED"));
+        Assert.Equal(1, _mim.PostCount);
     }
 
     [Fact]
     public async Task An_adoption_whose_mark_is_refused_writes_no_audit_event()
     {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
-        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true) };
+        var (engine, t) = await LostCopyAsync();
+        _mim.RecentActivity["FINISHED"] = [CopyActivity(IdA, "9.1", "9.2")];
         var taken = false;
         _mim.BeforeRecentActivity = () =>
         {
             if (taken) return;
-            TakeClaim(t); // after the pass read its list of UNKNOWN transfers, the row passes to another claim
+            TakeClaim(t);
             taken = true;
         };
 
-        await Engine().ReconcileUnknownAsync(CancellationToken.None);
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
 
         var rec = await _db.GetTransferRecordAsync(t);
         Assert.True(taken);
         Assert.Equal(TransferStatus.Unknown, rec.Status);
         Assert.Null(rec.MimJobId);
         Assert.Equal("", await AuditDetailsAsync(t, "RECONCILED"));
-        Assert.Equal(new[] { $"Job {job}: transfer {t} was no longer UNKNOWN under this claim; MIM job J-A was not recorded on it." }, Warnings);
+        Assert.Equal("", await AuditDetailsAsync(t, "TRANSFER_FAILED"));
+        Assert.Equal($"Job {rec.JobId}: transfer {t} was no longer UNKNOWN under this claim; MIM job {IdA} was not recorded on it.", Warnings.Last());
     }
 
     // JOB_CANCELLED: the cancellation and its audit event are written together, one job at a time.
@@ -2017,34 +1947,28 @@ public sealed class OrchestratorTests : IAsyncLifetime
         Assert.Equal(JobStatus.Cancelled, (await _db.GetJobAsync(job)).Status);
     }
 
-    // M-c / L-c ------------------------------------------------------------------------------
-
     [Fact]
-    public async Task Reconciliation_adopts_every_job_of_a_split_submission()
+    public async Task Reconciliation_adopts_every_job_of_an_exact_split_copy_and_polls_all_ids()
     {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15);
-        _mim.RecentActivity["FINISHED"] = new[] { History("J-A", "FINISHED", true), History("J-B", "FINISHED", true) };
-
-        await Engine().ReconcileUnknownAsync(CancellationToken.None);
-
+        var (engine, t) = await LostCopyAsync();
+        _mim.RecentActivity["FINISHED"] = [CopyActivity(IdB, "9.2"), CopyActivity(IdA, "9.1")];
+        var calls = 0;
+        _mim.BeforeRecentActivity = () => calls++;
+        await engine.ReconcileUnknownAsync(CancellationToken.None);
         var rec = await _db.GetTransferRecordAsync(t);
+        Assert.Equal(11, calls);
         Assert.Equal(TransferStatus.Submitted, rec.Status);
-        var adopted = new[] { rec.MimJobId! }.Concat((rec.AdditionalMimJobIds ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)).Order();
-        Assert.Equal(new[] { "J-A", "J-B" }, adopted);
-        Assert.Equal($"Adopted MIM job(s) {rec.MimJobId}, {rec.AdditionalMimJobIds} after an uncertain submission.", await AuditDetailsAsync(t, "RECONCILED"));
-    }
-
-    [Fact]
-    public async Task A_failed_mim_job_with_no_series_does_not_block_resubmission()
-    {
-        var job = await _db.SeedJobAsync(sourceLocationJson: "{\"aeTitle\":\"SRCAE\"}");
-        var t = await UnknownRetrievalAsync(job, minutesAgo: 15, attempts: 1);
-        _mim.RecentActivity["FAILED"] = new[] { History("J-F", "FAILED", withSeries: false) };
-
-        await Engine().ReconcileUnknownAsync(CancellationToken.None);
-
-        Assert.Equal(TransferStatus.Pending, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal(IdA, rec.MimJobId);
+        Assert.Equal(IdB, rec.AdditionalMimJobIds);
+        Assert.Equal("Exclusive COPY. Exact series coverage across 2 finished MIM job(s).", await AuditDetailsAsync(t, "RECONCILED"));
+        _mim.Get["job-history/" + IdA] = () => (HttpStatusCode.OK, CopyHistory(IdA, "9.1"));
+        _mim.Get["job-history/" + IdB] = () => (HttpStatusCode.OK, CopyHistory(IdA, "9.2"));
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        Assert.Equal(TransferStatus.Submitted, (await _db.GetTransferAsync(t)).Status);
+        _mim.Get["job-history/" + IdB] = () => (HttpStatusCode.OK, CopyHistory(IdB, "9.2"));
+        await engine.PollSubmittedAsync(CancellationToken.None);
+        Assert.Equal(TransferStatus.Finished, (await _db.GetTransferAsync(t)).Status);
+        Assert.Equal(1, _mim.PostCount);
     }
 
     // L-d ------------------------------------------------------------------------------------

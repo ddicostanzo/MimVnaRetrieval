@@ -157,6 +157,8 @@ public sealed class MimJobHistory
     public string? LastModified { get; set; }
     /// <summary>series: the series the job covered, one dictionary per series keyed by DICOM field name (StudyInstanceUID, SeriesInstanceUID, Modality, ...). Read with <see cref="SeriesFields.Get"/>.</summary>
     public List<Dictionary<string, JsonElement>>? Series { get; set; }
+    /// <summary>previousAttempts: retry lineage. A retry cannot be attributed to a new submission.</summary>
+    public List<string>? PreviousAttempts { get; set; }
     /// <summary>sourceIdentifier: the location the job read from.</summary>
     public DataLocation? SourceIdentifier { get; set; }
     /// <summary>destinationIdentifier: the location the job wrote to.</summary>
@@ -342,6 +344,13 @@ public sealed class MimAssistantClient
     /// <summary>Longest MIM job ID the service accepts; matches the VARCHAR(64) of mvr.Transfer.MimJobId.</summary>
     public const int MaxJobIdLength = 64;
 
+    /// <summary>Identifies the endpoint and receipt window qualified for exclusive recovery without storing a URL.</summary>
+    internal string RecoveryKey => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes($"{_opt.BaseUrl.TrimEnd('/')}/{_opt.HttpTimeoutSeconds}")));
+
+    /// <summary>Maximum elapsed time from the claim to receipt for a candidate history job.</summary>
+    internal TimeSpan ReceiptWindow => TimeSpan.FromSeconds(_opt.HttpTimeoutSeconds);
+
     private readonly IHttpClientFactory _factory;
     private readonly TokenProvider _token;
     private readonly MimApiOptions _opt;
@@ -429,13 +438,16 @@ public sealed class MimAssistantClient
     /// <param name="status">MIM JobStatus value, put in the URL path as given (not escaped; callers pass fixed names such as FINISHED).</param>
     /// <param name="since">Lower bound for the job's last update; sent in MIM timestamp form.</param>
     /// <param name="ct">Cancels the request.</param>
-    /// <returns>The matching jobs; an empty list when MIM sends no job list.</returns>
+    /// <returns>The matching jobs. A missing list makes the scan incomplete.</returns>
     /// <exception cref="MimApiException">The call failed or the response was not valid JSON.</exception>
     public async Task<List<MimJobHistory>> GetRecentActivityAsync(string status, DateTimeOffset since, CancellationToken ct)
     {
         var s = Uri.EscapeDataString(MimTime.Format(since));
         var ra = await GetAsync<RecentActivity>($"recent-activity/{status}?updated-since={s}", ct);
-        return ra.Jobs ?? new List<MimJobHistory>();
+        if (ra.Jobs is null || ra.Jobs.Any(h => h is null || string.IsNullOrWhiteSpace(h.JobId) ||
+            !string.Equals(h.Status, status, StringComparison.OrdinalIgnoreCase)))
+            throw new MimApiException(200, "INCOMPLETE_ACTIVITY", "Missing job list, ID or inconsistent status.");
+        return ra.Jobs;
     }
 
     /// <summary>
@@ -446,8 +458,8 @@ public sealed class MimAssistantClient
     /// <param name="ct">Cancels the wait for the response; when it fires the call throws OperationCanceledException rather than returning Uncertain.</param>
     /// <returns>
     /// NotSent when no request left or MIM refused before processing (token unavailable, 401/403, or 429 when MIM sends no error code); Accepted with the job IDs on a
-    /// 200 with acknowledged and valid IDs; NoSeries for NO_SERIES; Rejected for other client errors; Uncertain for client timeout,
-    /// network error, an unusable 200 body, FORWARD_TIME_OUT, 408 (when MIM sends no error code) and 5xx.
+    /// 200 with acknowledged and valid IDs; NoSeries for HTTP 400 with NO_SERIES; Rejected for other client errors; Uncertain for client timeout,
+    /// network error, an unusable 200 body, FORWARD_TIME_OUT, 408 and 5xx.
     /// </returns>
     /// <exception cref="System.OperationCanceledException">The caller's token was cancelled (a client-side HTTP timeout is reported as Uncertain instead).</exception>
     public async Task<TransferResult> TransferAsync(string payloadJson, CancellationToken ct)
@@ -491,7 +503,8 @@ public sealed class MimAssistantClient
                 if (fb is { Acknowledged: true, JobIds.Count: > 0 })
                 {
                     // Job IDs are stored in VARCHAR(64) and comma-joined; anything else cannot be tracked safely.
-                    if (fb.JobIds!.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > MaxJobIdLength || id.Contains(',')))
+                    if (fb.JobIds!.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > MaxJobIdLength || id.Contains(',') || id.Trim() != id)
+                        || fb.JobIds.Distinct(StringComparer.OrdinalIgnoreCase).Count() != fb.JobIds.Count)
                         return new(TransferOutcome.Uncertain, Array.Empty<string>(), "UNEXPECTED_JOB_ID", BodySummary(text));
                     return new(TransferOutcome.Accepted, fb.JobIds!, null, null);
                 }
@@ -512,16 +525,16 @@ public sealed class MimAssistantClient
                 // 429: the request was refused before processing; put it back and back off.
                 if (resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
                     return new(TransferOutcome.NotSent, Array.Empty<string>(), "HTTP_429", "MIM is throttling requests.");
-                // 408: the server gave up waiting; it may or may not have created a job.
-                if (resp.StatusCode == System.Net.HttpStatusCode.RequestTimeout)
-                    return new(TransferOutcome.Uncertain, Array.Empty<string>(), "HTTP_408", msg);
             }
 
             return code switch
             {
-                "NO_SERIES" => new(TransferOutcome.NoSeries, Array.Empty<string>(), code, msg),
-                "FORWARD_TIME_OUT" => new(TransferOutcome.Uncertain, Array.Empty<string>(), code, msg),
-                _ when (int)resp.StatusCode >= 500 => new(TransferOutcome.Uncertain, Array.Empty<string>(), code ?? "HTTP_" + (int)resp.StatusCode, msg),
+                // A contradictory body must never turn an ambiguous transport failure into permission to retry.
+                _ when (int)resp.StatusCode >= 500 || resp.StatusCode == System.Net.HttpStatusCode.RequestTimeout =>
+                    new(TransferOutcome.Uncertain, Array.Empty<string>(), "HTTP_" + (int)resp.StatusCode, msg),
+                "NO_SERIES" when resp.StatusCode == System.Net.HttpStatusCode.BadRequest =>
+                    new(TransferOutcome.NoSeries, Array.Empty<string>(), code, msg),
+                "NO_SERIES" or "FORWARD_TIME_OUT" => new(TransferOutcome.Uncertain, Array.Empty<string>(), code, msg),
                 _ => new(TransferOutcome.Rejected, Array.Empty<string>(), code ?? "HTTP_" + (int)resp.StatusCode, msg)
             };
         }

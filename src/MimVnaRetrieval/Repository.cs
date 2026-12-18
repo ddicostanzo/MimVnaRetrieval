@@ -160,6 +160,12 @@ public sealed class TransferRecord
     public int Attempts { get; set; }
     /// <summary>Identifies the current submission claim (set by BeginSubmit); later transitions must present it.</summary>
     public Guid? ClaimToken { get; set; }
+    /// <summary>Endpoint and timeout fingerprint captured only for a COPY claimed in exclusive mode.</summary>
+    public string? RecoveryKey { get; set; }
+    /// <summary>Fixed SQL-clock deadline for the uncertain submission. Null on legacy rows.</summary>
+    public DateTimeOffset? ReconcileAt { get; set; }
+    /// <summary>True while a failed transfer may still have remote effects. Blocks overlapping claims until reviewed.</summary>
+    public bool NeedsReview { get; set; }
     /// <summary>mvr.Transfer.NextAttemptAt: earliest time a PENDING transfer may be submitted; null means now.</summary>
     public DateTimeOffset? NextAttemptAt { get; set; }
     /// <summary>mvr.Transfer.SubmittedAt: when the latest submission began (set before the HTTP call).</summary>
@@ -711,9 +717,44 @@ INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_CANCE
             "SELECT COUNT(1) FROM mvr.Transfer WHERE JobId = @jobId AND Status IN @active", new { jobId, active = Ansi(ActiveTransfer, 16) }, ct));
     }
 
+    // Same predicate in the queue (before TOP), the serialized claim and adoption. An operation that might still
+    // be running survives job cancellation and local failure. Use resolved locations, never user-provided aliases.
+    // A missing location cannot establish that routes differ. Unknown UID coverage falls back to the patient.
+    private const string NoOverlap = @"
+AND NOT EXISTS (
+    SELECT 1 FROM mvr.Transfer b JOIN mvr.Job bj ON bj.JobId = b.JobId
+    WHERE b.TransferId <> t.TransferId AND b.Kind = t.Kind
+      AND (b.Status IN ('UNKNOWN','SUBMITTED') OR b.NeedsReview = 1)
+      AND (
+        (t.Kind = 'RETRIEVE'
+          AND (t.Mrn IS NULL OR b.Mrn IS NULL OR UPPER(t.Mrn) = UPPER(b.Mrn))
+          AND (t.Modality IS NULL OR b.Modality IS NULL OR UPPER(t.Modality) = UPPER(b.Modality))
+          AND (t.WindowStart IS NULL OR b.WindowEnd IS NULL OR t.WindowStart <= b.WindowEnd)
+          AND (b.WindowStart IS NULL OR t.WindowEnd IS NULL OR b.WindowStart <= t.WindowEnd)
+          AND NOT EXISTS (
+              SELECT 1 WHERE JSON_VALUE(j.SourceLocationJson, '$.uniqueId') <> JSON_VALUE(bj.SourceLocationJson, '$.uniqueId')
+                          OR JSON_VALUE(j.StagingLocationJson, '$.uniqueId') <> JSON_VALUE(bj.StagingLocationJson, '$.uniqueId')))
+        OR
+        (t.Kind = 'COPY'
+          AND NOT EXISTS (
+              SELECT 1 WHERE JSON_VALUE(j.StagingListJson, '$.serverId') <> JSON_VALUE(bj.StagingListJson, '$.serverId')
+                          OR JSON_VALUE(j.StagingListJson, '$.patientListName') <> JSON_VALUE(bj.StagingListJson, '$.patientListName'))
+          AND (j.FinalOperation = 'MOVE' OR bj.FinalOperation = 'MOVE' OR NOT EXISTS (
+              SELECT 1 WHERE JSON_VALUE(j.DestinationJson, '$.serverId') <> JSON_VALUE(bj.DestinationJson, '$.serverId')
+                          OR JSON_VALUE(j.DestinationJson, '$.patientListName') <> JSON_VALUE(bj.DestinationJson, '$.patientListName')))
+          AND (EXISTS (
+              SELECT 1 FROM mvr.RequestSeries x JOIN mvr.RequestSeries y ON y.SeriesInstanceUid = x.SeriesInstanceUid
+              WHERE x.CopyTransferId = t.TransferId AND y.CopyTransferId = b.TransferId)
+            OR ((t.Mrn IS NULL OR b.Mrn IS NULL OR UPPER(t.Mrn) = UPPER(b.Mrn))
+                AND (t.ExpectedSeriesCount IS NULL OR b.ExpectedSeriesCount IS NULL
+                  OR (SELECT COUNT(DISTINCT SeriesInstanceUid) FROM mvr.RequestSeries WHERE CopyTransferId = t.TransferId) < t.ExpectedSeriesCount
+                  OR (SELECT COUNT(DISTINCT SeriesInstanceUid) FROM mvr.RequestSeries WHERE CopyTransferId = b.TransferId) < b.ExpectedSeriesCount))))
+      )
+)";
+
     /// <summary>
     /// Reads PENDING transfers of a kind that may be submitted now: NextAttemptAt empty or past, and the job VALIDATED or RUNNING
-    /// with no cancel request. Oldest job and transfer first.
+    /// with no cancel request or overlapping transfer in flight or under review. Oldest job and transfer first.
     /// </summary>
     /// <param name="kind">RETRIEVE or COPY.</param>
     /// <param name="top">Maximum rows to return.</param>
@@ -727,7 +768,8 @@ SELECT TOP (@top) t.*
 FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
 WHERE t.Kind = @kind AND t.Status = 'PENDING'
   AND (t.NextAttemptAt IS NULL OR t.NextAttemptAt <= SYSDATETIMEOFFSET())
-  AND j.Status IN ('VALIDATED','RUNNING') AND j.CancelRequested = 0
+  AND j.Status IN ('VALIDATED','RUNNING') AND j.CancelRequested = 0 AND t.NeedsReview = 0
+" + NoOverlap + @"
 ORDER BY t.JobId, t.TransferId", new { kind = Ansi(kind, 16), top }, ct))).ToList();
     }
 
@@ -742,6 +784,17 @@ ORDER BY t.JobId, t.TransferId", new { kind = Ansi(kind, 16), top }, ct))).ToLis
             "SELECT * FROM mvr.Transfer WHERE Status = @status ORDER BY TransferId", new { status = Ansi(status, 16) }, ct))).ToList();
     }
 
+    /// <summary>Reads UNKNOWN rows due for a decision by SQL time. Older claims without a deadline use the
+    /// configured grace. Missing submission times go straight to review.</summary>
+    internal async Task<List<TransferRecord>> GetDueUnknownTransfersAsync(int graceMinutes, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        return (await cn.QueryAsync<TransferRecord>(Cmd(@"
+SELECT * FROM mvr.Transfer WHERE Status = 'UNKNOWN'
+  AND (SubmittedAt IS NULL OR COALESCE(ReconcileAt, DATEADD(MINUTE, @graceMinutes, SubmittedAt)) <= SYSDATETIMEOFFSET())
+ORDER BY TransferId", new { graceMinutes }, ct))).ToList();
+    }
+
     /// <summary>
     /// Records the attempt BEFORE the HTTP call, so a crash mid-call leaves the row UNKNOWN (reconciled, never blindly resent).
     /// Compare-and-swap: only a PENDING transfer whose job has no cancel request is claimed. The claim fails when the row
@@ -752,16 +805,31 @@ ORDER BY t.JobId, t.TransferId", new { kind = Ansi(kind, 16), top }, ct))).ToLis
     /// </summary>
     /// <param name="transferId">mvr.Transfer.TransferId.</param>
     /// <param name="ct">Cancels the database call.</param>
+    /// <param name="graceMinutes">Time until a recovery decision, fixed on this claim.</param>
+    /// <param name="recoveryKey">Endpoint fingerprint in exclusive mode, otherwise null.</param>
     /// <returns>The new claim token, or null when the transfer was not claimed and must not be submitted.</returns>
-    public async Task<Guid?> BeginSubmitAsync(long transferId, CancellationToken ct)
+    public async Task<Guid?> BeginSubmitAsync(long transferId, CancellationToken ct, int graceMinutes = 10, string? recoveryKey = null)
     {
         var claim = Guid.NewGuid();
         await using var cn = await OpenAsync(ct);
-        var n = await cn.ExecuteAsync(Cmd(@"
-UPDATE t SET Status = 'UNKNOWN', Attempts = t.Attempts + 1, SubmittedAt = SYSDATETIMEOFFSET(), ClaimToken = @claim,
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        // Two stale queues can point to different, overlapping rows. Serialize just this check and write, never HTTP.
+        var n = await cn.ExecuteScalarAsync<int>(Cmd(@"
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource = 'MimVnaRetrieval.Claim', @LockMode = 'Exclusive',
+    @LockOwner = 'Transaction', @LockTimeout = 5000;
+IF @rc < 0 THROW 51000, 'Could not serialize transfer claims.', 1;
+DECLARE @now datetimeoffset = SYSDATETIMEOFFSET();
+UPDATE t SET Status = 'UNKNOWN', Attempts = t.Attempts + 1, SubmittedAt = @now, ClaimToken = @claim,
+    ReconcileAt = DATEADD(MINUTE, @graceMinutes, @now),
+    RecoveryKey = CASE WHEN t.Kind = 'COPY' AND j.FinalOperation = 'COPY' THEN @recoveryKey END,
     NextAttemptAt = NULL, MimJobId = NULL, AdditionalMimJobIds = NULL, MimStatus = NULL
 FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
-WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested = 0", new { transferId, claim }, ct));
+WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested = 0
+  AND j.Status IN ('VALIDATED','RUNNING') AND t.NeedsReview = 0
+" + NoOverlap + @";
+SELECT @@ROWCOUNT;", new { transferId, claim, graceMinutes, recoveryKey }, ct, tx));
+        await tx.CommitAsync(ct);
         return n == 1 ? claim : null;
     }
 
@@ -778,7 +846,7 @@ WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested 
         await using var cn = await OpenAsync(ct);
         return await cn.ExecuteAsync(Cmd(@"
 UPDATE mvr.Transfer SET Status = 'PENDING', Attempts = CASE WHEN Attempts > 0 THEN Attempts - 1 ELSE 0 END,
-    SubmittedAt = NULL, NextAttemptAt = @nextAttemptAt, FailureReason = @reason
+    SubmittedAt = NULL, ReconcileAt = NULL, RecoveryKey = NULL, NextAttemptAt = @nextAttemptAt, FailureReason = @reason
 WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct)) == 1;
     }
 
@@ -789,14 +857,9 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
     /// <param name="additional">Further job IDs, comma separated, or null.</param>
     /// <param name="ct">Cancels the database call.</param>
     /// <returns>True when the row was UNKNOWN with this claim and is now SUBMITTED (FailureReason cleared); false for a stale writer.</returns>
-    /// <remarks>The unique index on MimJobId makes the update throw if another transfer already holds that job ID.</remarks>
-    public async Task<bool> MarkSubmittedAsync(long transferId, Guid? claim, string mimJobId, string? additional, CancellationToken ct)
-    {
-        await using var cn = await OpenAsync(ct);
-        return await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
-WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, mimJobId, additional }, ct)) == 1;
-    }
+    /// <remarks>The registry makes the transaction fail if another transfer already holds any of these IDs.</remarks>
+    public Task<bool> MarkSubmittedAsync(long transferId, Guid? claim, string mimJobId, string? additional, CancellationToken ct) =>
+        RecordJobIdsAsync(null, transferId, claim, mimJobId, additional, null, ct);
 
     /// <summary>
     /// UNKNOWN -> SUBMITTED for a transfer that adopts MIM job(s) found by reconciliation, with a RECONCILED audit event, in
@@ -811,24 +874,36 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
     /// <param name="auditDetail">Detail of the RECONCILED event, truncated to 2000 characters.</param>
     /// <param name="ct">Cancels the database calls.</param>
     /// <returns>True when the row was UNKNOWN with this claim, is now SUBMITTED and the event was written; false for a stale writer, with nothing written.</returns>
-    /// <remarks>The unique index on MimJobId makes the update throw if another transfer already holds that job ID; nothing is written then.</remarks>
-    public async Task<bool> MarkReconciledWithAuditAsync(long jobId, long transferId, Guid? claim, string mimJobId, string? additional,
-        string auditDetail, CancellationToken ct)
+    /// <remarks>The registry makes the transaction fail if another transfer already holds any of these IDs; nothing is written then.</remarks>
+    public Task<bool> MarkReconciledWithAuditAsync(long jobId, long transferId, Guid? claim, string mimJobId, string? additional,
+        string auditDetail, CancellationToken ct) =>
+        RecordJobIdsAsync(jobId, transferId, claim, mimJobId, additional, auditDetail, ct);
+
+    private async Task<bool> RecordJobIdsAsync(long? jobId, long transferId, Guid? claim, string mimJobId, string? additional,
+        string? auditDetail, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
         var marked = await cn.ExecuteAsync(Cmd(@"
-UPDATE mvr.Transfer SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
-WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
-            new { transferId, claim, mimJobId, additional }, ct, tx));
+UPDATE t SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
+FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
+WHERE t.TransferId = @transferId AND t.Status = 'UNKNOWN' AND (t.ClaimToken = @claim OR (t.ClaimToken IS NULL AND @claim IS NULL))"
+            + (auditDetail is null ? "" : " AND j.JobId = @jobId AND j.CancelRequested = 0 AND j.Status IN ('RUNNING','VALIDATED') " + NoOverlap),
+            new { jobId, transferId, claim, mimJobId, additional }, ct, tx));
         if (marked != 1)
         {
             await tx.RollbackAsync(ct);
             return false;
         }
-        await cn.ExecuteAsync(Cmd(
-            "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'RECONCILED', @detail)",
-            new { jobId, transferId, detail = MimAssistantClient.Truncate(auditDetail, 2000) }, ct, tx));
+        // Reserve every ID atomically, including collisions between a primary and a secondary or two secondaries.
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.TransferJobId (MimJobId, TransferId)
+SELECT value, @transferId FROM STRING_SPLIT(@ids, ',')",
+            new { transferId, ids = additional is null ? mimJobId : mimJobId + "," + additional }, ct, tx));
+        if (auditDetail is not null)
+            await cn.ExecuteAsync(Cmd(
+                "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'RECONCILED', @detail)",
+                new { jobId, transferId, detail = MimAssistantClient.Truncate(auditDetail, 2000) }, ct, tx));
         await tx.CommitAsync(ct);
         return true;
     }
@@ -882,7 +957,7 @@ UPDATE mvr.Transfer SET Status = 'PENDING', NextAttemptAt = @nextAttemptAt, Fail
 WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))", new { transferId, claim, nextAttemptAt, reason }, ct)) == 1;
     }
 
-    /// <summary>Checks whether any transfer already holds a MIM job ID, as MimJobId or inside the comma-separated AdditionalMimJobIds.</summary>
+    /// <summary>Checks the unique registry covering all primary and additional MIM job IDs.</summary>
     /// <param name="mimJobId">MIM job ID to look for.</param>
     /// <param name="ct">Cancels the database call.</param>
     /// <returns>True when a transfer already records the ID.</returns>
@@ -890,8 +965,7 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
     {
         await using var cn = await OpenAsync(ct);
         return await cn.ExecuteScalarAsync<int>(Cmd(@"
-SELECT COUNT(1) FROM mvr.Transfer
-WHERE MimJobId = @mimJobId OR ',' + COALESCE(AdditionalMimJobIds, '') + ',' LIKE '%,' + @mimJobId + ',%'",
+SELECT COUNT(1) FROM mvr.TransferJobId WHERE MimJobId = @mimJobId",
             new { mimJobId = Ansi(mimJobId, 64) }, ct)) > 0;
     }
 
@@ -1007,6 +1081,25 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
     private const string InsertTransferStalledSql =
         "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'TRANSFER_STALLED', @detail)";
 
+    /// <summary>Closes only an unresolved UNKNOWN claim and audits it atomically. A late acknowledgement that
+    /// already moved this same claim to SUBMITTED wins. The flag continues to block overlapping claims.</summary>
+    internal async Task<bool> RequireReviewAsync(long jobId, long transferId, Guid? claim, CancellationToken ct)
+    {
+        const string detail = "Submission outcome unknown. No automatic retry. Verify in MIM before releasing overlapping transfers.";
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        var marked = await cn.ExecuteAsync(Cmd(@"
+UPDATE mvr.Transfer SET Status = 'FAILED', NeedsReview = 1, FailureReason = @detail,
+    CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+WHERE TransferId = @transferId AND JobId = @jobId AND Status = 'UNKNOWN'
+    AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
+            new { jobId, transferId, claim, detail }, ct, tx));
+        if (marked == 1)
+            await cn.ExecuteAsync(Cmd(InsertTransferFailedSql, new { jobId, transferId, detail }, ct, tx));
+        await tx.CommitAsync(ct);
+        return marked == 1;
+    }
+
     /// <summary>
     /// Fails an in-flight transfer and writes its TRANSFER_FAILED audit event in one transaction: the guarded
     /// in-flight -> FAILED mark (as <see cref="MarkTerminalAsync"/> does it) and the audit row. A stop or error part-way
@@ -1022,7 +1115,7 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
     /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and both rows were written; false for a stale writer, with nothing written.</returns>
     public Task<bool> FailTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, int? seriesCount,
         string reason, CancellationToken ct) =>
-        FailWithAuditAsync(InsertTransferFailedSql, jobId, transferId, claim, mimStatus, seriesCount, reason, ct);
+        FailWithAuditAsync(InsertTransferFailedSql, jobId, transferId, claim, mimStatus, seriesCount, reason, false, ct);
 
     /// <summary>
     /// Fails an in-flight transfer that passed its stall limit and writes its TRANSFER_STALLED audit event in one
@@ -1037,7 +1130,7 @@ INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId
     /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and both rows were written; false for a stale writer, with nothing written.</returns>
     public Task<bool> FailStalledTransferWithAuditAsync(long jobId, long transferId, Guid? claim, string? mimStatus, string reason,
         CancellationToken ct) =>
-        FailWithAuditAsync(InsertTransferStalledSql, jobId, transferId, claim, mimStatus, null, reason, ct);
+        FailWithAuditAsync(InsertTransferStalledSql, jobId, transferId, claim, mimStatus, null, reason, true, ct);
 
     /// <summary>
     /// UNKNOWN -> PENDING for a later retry, with a RESUBMIT audit event, in one transaction: the guarded requeue (as
@@ -1088,50 +1181,51 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
     /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
     /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
     /// <param name="ct">Cancels the database call.</param>
-    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
+    /// <returns>True when the transfer was UNKNOWN with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
     public Task<bool> FailRejectedTransferThenAuditAsync(long jobId, long transferId, Guid? claim, string reason, CancellationToken ct) =>
-        FailThenAuditAsync(InsertTransferRejectedSql, jobId, transferId, claim, reason, ct);
+        FailThenAuditAsync(InsertTransferRejectedSql, jobId, transferId, claim, reason, false, ct);
 
     /// <summary>
     /// Fails an in-flight transfer for which MIM returned a job ID another transfer already tracks, then writes its
     /// MIM_JOB_ID_CONFLICT audit event. The same as <see cref="FailRejectedTransferThenAuditAsync"/> apart from the event
-    /// type: the mark commits first, because a transfer left UNKNOWN here could be submitted again.
+    /// type and the persistent block on overlapping submissions until manual review.
     /// </summary>
     /// <param name="jobId">The transfer's job, stored on the audit event.</param>
     /// <param name="transferId">mvr.Transfer.TransferId.</param>
     /// <param name="claim">Claim token the caller holds; must match the row's token, as for <see cref="MarkTerminalAsync"/>.</param>
     /// <param name="reason">FailureReason and audit detail, each truncated to 2000 characters.</param>
     /// <param name="ct">Cancels the database call.</param>
-    /// <returns>True when the transfer was UNKNOWN or SUBMITTED with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
+    /// <returns>True when the transfer was UNKNOWN with this claim and is now FAILED with its event; false for a stale writer, with nothing written.</returns>
     public Task<bool> FailConflictingTransferThenAuditAsync(long jobId, long transferId, Guid? claim, string reason, CancellationToken ct) =>
-        FailThenAuditAsync(InsertJobIdConflictSql, jobId, transferId, claim, reason, ct);
+        FailThenAuditAsync(InsertJobIdConflictSql, jobId, transferId, claim, reason, true, ct);
 
     // No transaction on purpose: each statement commits on its own, so the audit insert cannot roll the FAILED mark back.
     private async Task<bool> FailThenAuditAsync(string insertAuditSql, long jobId, long transferId, Guid? claim, string reason,
-        CancellationToken ct)
+        bool conflict, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         return await cn.ExecuteScalarAsync<int>(Cmd($@"
-UPDATE mvr.Transfer SET Status = 'FAILED', SeriesCount = NULL, FailureReason = @detail,
+UPDATE mvr.Transfer SET Status = 'FAILED', SeriesCount = NULL, FailureReason = @detail, NeedsReview = @conflict,
     CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
-WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL));
+WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL));
 DECLARE @n INT = @@ROWCOUNT;
 IF @n = 1
     {insertAuditSql};
-SELECT @n;", new { jobId, transferId, claim, detail = MimAssistantClient.Truncate(reason, 2000) }, ct)) == 1;
+SELECT @n;", new { jobId, transferId, claim, conflict,
+            detail = MimAssistantClient.Truncate(reason, 2000) }, ct)) == 1;
     }
 
     private async Task<bool> FailWithAuditAsync(string insertAuditSql, long jobId, long transferId, Guid? claim, string? mimStatus,
-        int? seriesCount, string reason, CancellationToken ct)
+        int? seriesCount, string reason, bool stalled, CancellationToken ct)
     {
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
         var detail = MimAssistantClient.Truncate(reason, 2000);
         var marked = await cn.ExecuteAsync(Cmd(@"
 UPDATE mvr.Transfer SET Status = 'FAILED', MimStatus = COALESCE(@mimStatus, MimStatus), SeriesCount = @seriesCount,
-    FailureReason = @detail, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
+    NeedsReview = @stalled, FailureReason = @detail, CompletedAt = SYSDATETIMEOFFSET(), LastCheckedAt = SYSDATETIMEOFFSET()
 WHERE TransferId = @transferId AND Status IN ('UNKNOWN', 'SUBMITTED') AND (ClaimToken = @claim OR (ClaimToken IS NULL AND @claim IS NULL))",
-            new { transferId, claim, mimStatus, seriesCount, detail }, ct, tx));
+            new { transferId, claim, mimStatus, seriesCount, detail, stalled }, ct, tx));
         if (marked != 1)
         {
             await tx.RollbackAsync(ct);

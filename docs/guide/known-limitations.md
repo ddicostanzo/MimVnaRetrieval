@@ -16,20 +16,18 @@ These were found against a real MIM server in December 2026. The service is buil
 |---|---|
 | A UTF-8 byte order mark (BOM) in the request body makes MIM reply `NO_PAYLOAD`. | Bodies are always written without a BOM. |
 | `Request-Timeout` is in **seconds** (180000 was taken as 50 hours). | Sends `MimApi:RequestTimeoutSeconds` (180). |
-| `FORWARD_TIME_OUT` can come back quickly and does not prove whether a job was created. | The transfer is `UNKNOWN`. The service searches `recent-activity` for a matching job before any resubmission, and never resends immediately. See [reconciliation](process.md#reconciliation). |
+| `FORWARD_TIME_OUT` can come back quickly and does not prove whether a job was created. | The transfer is `UNKNOWN`. The service never replays a submission based on missing history. See [reconciliation](process.md#reconciliation). |
 | A transfer from the VNA straight into a patient list is refused as "incompatible". | Step 1 always targets the MIM DICOM receiver (the staging AE). |
-| A copy between two lists on the same MIM server shows **source equal to destination** in the job history, although the data lands correctly. | Results are verified in the MIM client. The job history's `destinationIdentifier` is not trusted. |
+| A copy between two lists on the same MIM server shows **source equal to destination** in the job history, although the data lands correctly. | Results are verified in the MIM client. This prevents automatic history recovery for such a route. |
 | A patient list identified only by `uniqueId` and `type` returned `NO_SERIES`. | Sources use the full identifier. The destination uses the server ID and patient list name, without the `uniqueId`, which copied correctly. |
 | A query by SeriesInstanceUID alone against the VNA hung. | VNA queries always include Patient ID, modality and study date. |
-| HTTP 429 (throttling) and 408 may come back without a MIM error code. | 429: nothing was sent, so submissions pause for 5 minutes and the transfer is retried without using an attempt. 408: the outcome is unknown, so it is reconciled before any resubmission. |
-| `NO_SERIES` comes back immediately when nothing matches. | A retrieval ends `NO_SERIES` and the request may become `NO_MATCH`. For a copy the service retries later, in case Clinical is still indexing. |
+| HTTP 429 (throttling) and 408 may come back without a MIM error code. | 429: nothing was sent, so submissions pause for 5 minutes and the transfer is retried without using an attempt. HTTP 408 leaves the submission uncertain and cannot authorize a retry. |
+| `NO_SERIES` comes back immediately when nothing matches. | On HTTP 400 a retrieval ends `NO_SERIES` and the request may become `NO_MATCH`. For a copy the service retries later, in case Clinical is still indexing. |
 
 ## Not yet verified: test before production use
 
-Four of these five items are resolved: two on 2026-12-04, and on 2026-12-07 several series per copy (pilot Test A) and
-reconciliation matching (pilot Test B). The last, several MIM job IDs for one transfer, cannot be forced and is to be
-watched for in the pilot. The pilot run sheet is [here](../pilot/2026-12-04-pilot-run-sheet.md): it holds the tests
-and their results, and says what to watch for the multi-job case.
+The [pilot run sheet](../pilot/2026-12-04-pilot-run-sheet.md) records the earlier tests. Exclusive recovery and
+the completeness of split jobs remain unverified for deployment.
 
 ### Several series in one copy request {#verify-or-group}
 
@@ -77,39 +75,34 @@ series that existed before the retrieval.
 
 ### Reconciliation matching {#verify-reconciliation}
 
-**Status: resolved 2026-12-07 (pilot Test B, parts B1 and B2). The crash case (B3) was not run.**
+**Keep `Service:ExclusiveApiSubmitter` off unless the site can meet all conditions below.** MIM Assistant 7.4
+accepts `seriesToMove`, `destination` and `type`. It documents no caller-defined ID for `POST /transfer`.
+A rule name, token name, patient and timestamp cannot distinguish two applications making identical requests.
+The SQL engine lock covers one database. It cannot exclude another client, QA script or independent database.
 
-Pilot Test B simulated a lost reply on a non-production list. In B1 the MIM job existed: the service adopted the same
-job (`RECONCILED`), did not resubmit, and `Attempts` stayed at 1. In B2 nothing had reached MIM: the service waited out
-the 10-minute grace, resubmitted once (`RESUBMIT`, `Attempts` 2), and MIM showed one retrieval job. Both jobs then
-completed. B3 (killing the process while a POST is in flight) was not run; B1 and B2 cover both of its possible
-outcomes, but not the timing of a real crash.
+- Enforce exclusive API submission for this database at the Assistant endpoint, including QA access and retries.
+  Drain old work before changing access or repointing the endpoint. Keep clocks synchronized.
+- On an isolated test installation with synthetic data, compare complete acknowledged job ID sets against all
+  activity statuses, including split jobs. Require exact source and destination identifiers, patient metadata,
+  receipt times and a complete, non-overlapping UID partition with no additional jobs lacking series.
+  A shared name, an aliased destination or a partial list cannot pass this check.
+- Simulate lost replies, restart, empty and unavailable activity, and a competing attempt. Only the exact COPY
+  may recover. Verify one POST, unchanged deadlines, and review for every unresolved result, including MOVE.
+  Disable this option if isolation or coverage is lost or cannot be demonstrated.
 
-After an uncertain submission the service searches MIM's recent activity (all nine statuses, from two minutes before the
-oldest submission) for jobs whose rule name starts with `MIM Assistant API Rule Transfer`. A job is **adopted** only if:
+The API lists triggering series and has no submission group ID or atomic history snapshot. Even exact UID coverage
+is conditional evidence. The same-server list behaviour above is a reason to leave recovery off. Normal
+acknowledged transfers continue to use the returned IDs. See [reconciliation](process.md#reconciliation).
 
-- it is not already attached to another transfer;
-- every series it lists fits this transfer (for step 1 the Patient ID, source AE, modality and a study date inside the
-  window; for step 2 the SeriesInstanceUIDs are among those requested);
-- no other `UNKNOWN` transfer of the same kind fits the same job.
-
-If a job that could be this transfer's exists but cannot be attributed (it is still running with no series listed, or
-several transfers fit it), the service does **not** resubmit, because that could duplicate the transfer. It waits, and
-after the stall limit marks the transfer `FAILED` with "unattributed MIM job(s) could belong to this transfer". A
-finished or failed MIM job with no series does not block a resubmission. If nothing fits, the service resubmits, up
-to `Service:MaxSubmitAttempts` in all.
-
-The exact rules are in [reconciliation](process.md#reconciliation). To test: stop the service mid-submission on a
-non-production list, as the run sheet describes. The three cases to see are an adoption (`RECONCILED`, no resubmission), a
-resubmission after the grace period (`RESUBMIT`), and, for a real crash during a POST, either one but never both.
+The 2026-12-07 pilot B1 and B2 exercised the previous retrieval adoption and no-match retry rules. B3 was not run.
+Those results do not qualify exclusive recovery. Both uncertain retrieval cases now go to review.
 
 ### Several MIM job IDs for one transfer {#verify-multi-job-ids}
 
 **Status: open. Cannot be forced; watch for it in the pilot.**
 
 MIM returned one job ID for 33 series. If one submission returns several, all are tracked (the first in `MimJobId`,
-the others in `AdditionalMimJobIds`), and the transfer finishes when every job has finished. Reconciliation adopts all
-of them when each fits only this transfer; if any one is contested, none are adopted. This path has not been seen in
+the others in `AdditionalMimJobIds`), and the transfer finishes when every job has finished. History recovery requires the exclusive COPY checks above. This path has not been seen in
 practice. A job ID that is already attached to another transfer fails the transfer for review, with the audit event
 `MIM_JOB_ID_CONFLICT`.
 
@@ -149,8 +142,8 @@ each says what you will see and what to do. They come from the code reviews and 
 | Behaviour | Effect and what to do |
 |---|---|
 | Cancel does not stop transfers already submitted to MIM (the MIM API has no cancel endpoint). | Their images still arrive. The result files, written at once, do not reflect them. Check the MIM client or `mvr.Transfer`. This is a recorded decision. |
-| A transfer that was `UNKNOWN` when its job was cancelled, and is later put back in the queue by reconciliation, stays `PENDING`. | It is never submitted, because pending work of a cancelled job is not picked up. A `PENDING` transfer under a `CANCELLED` job is not a fault. |
-| A stalled transfer becomes `FAILED` while the MIM job may still be running. | The request reports `FAILED` although data may still arrive, and a later request of the same job could queue a second copy of the same series. Verify in MIM before resubmitting. |
+| A job was cancelled while a transfer was `UNKNOWN`. | The unresolved transfer goes to review at its deadline. No automatic retry is scheduled. |
+| A stalled transfer becomes `FAILED` while the MIM job may still be running. | Overlapping submissions wait for [review](operator-guide.md#reviewing-uncertain-transfers). |
 | Submissions are processed in job order. | A large early job is served before later small ones. |
 | `Service:MaxConcurrentRetrievals` and a job's `--max-concurrent` apply to retrievals only. | Copies are limited only by `Service:MaxConcurrentCopies`. |
 
@@ -166,4 +159,4 @@ each says what you will see and what to do. They come from the code reviews and 
 | `protect-token` checks the 20-character minimum before trimming, and the token is saved trimmed. | A token padded with spaces could be saved shorter than 20 characters. Paste carefully and confirm with `locations`. |
 | The token file is written in place, and the cached token is dropped if the file is deleted. | A read during rotation can see a partial file; it is treated as "not sent" and retried. A deleted token file makes calls fail even though a token was cached. |
 | When the certificate pin matches, every TLS error on that certificate is accepted (including host name and expiry). | That is how a pin works. Prefer installing the issuing CA instead. See [security](security.md#tls-and-certificate-pinning). |
-| While any transfer is `UNKNOWN`, each tick makes nine `recent-activity` calls. | Normal; it stops when the transfer is settled. |
+| Recent activity scans are conditional. | Only due exclusive copies trigger a scan of the 11 statuses. Shared mode makes no such calls. |

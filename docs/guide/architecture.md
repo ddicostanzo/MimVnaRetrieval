@@ -112,12 +112,13 @@ Two instances on one database would both submit the same pending transfer. `Sing
 
 The lock is a second line of defence. The first is the compare-and-swap claim of each transfer (`PENDING` to
 `UNKNOWN` only if it is still `PENDING` and the job is not cancel-requested), plus a `ClaimToken` so an instance holding
-an older claim of a row cannot overwrite a newer one.
+an older claim of a row cannot overwrite a newer one. The transaction-scoped `MimVnaRetrieval.Claim` lock
+serializes overlap checks across different transfer rows. It is released before HTTP.
 
 ## Database schema
 
 Schema `mvr`, SQL Server 2016 or later. `sql/001_create_schema.sql` is the one-time baseline (it skips itself if the
-schema exists). `sql/002_hardening.sql` is safe to re-run and brings an existing database to the current form. Both
+schema exists). Apply `sql/002_hardening.sql` and `sql/003_transfer_recovery.sql` in order at compatibility level 130 or later. The scripts
 contain or produce PHI (MRNs, UIDs, descriptions): restrict access accordingly. The service needs
 `SELECT, INSERT, UPDATE` on the schema and nothing else.
 
@@ -210,6 +211,15 @@ One row per call to `POST /transfer` that the service intends to make: `RETRIEVE
 | `FailureReason` | `NVARCHAR(2048)` | Yes | Why it failed or was retried. May hold MIM error text. |
 | `CreatedAt` | `DATETIMEOFFSET` | No | Default `SYSDATETIMEOFFSET()`. |
 | `ClaimToken` | `UNIQUEIDENTIFIER` | Yes | Added by 002. Identifies the current submission claim; every later state change must present it. |
+| `RecoveryKey` | `VARCHAR(64)` | Yes | SHA-256 of the configured endpoint and HTTP timeout on a qualified COPY claim. |
+| `ReconcileAt` | `DATETIMEOFFSET` | Yes | SQL deadline fixed at claim time. |
+| `NeedsReview` | `BIT` | No | Default 0. A failed transfer with possible remote effects still blocks overlapping work. |
+
+### `mvr.TransferJobId`
+
+Migration 003 backfills a case-insensitive unique `MimJobId` (`VARCHAR(64)`) and owning `TransferId` (`BIGINT`)
+for each primary and additional ID. Acknowledgements and adoptions reserve all IDs in the transfer transaction.
+The primary and comma-separated columns on `mvr.Transfer` remain the polling and reporting representation.
 
 ### `mvr.RequestRetrieval`
 
@@ -273,7 +283,7 @@ Added by 002. Records the migrations that have been applied.
 
 | Column | Type | Null | Meaning |
 |---|---|---|---|
-| `Version` | `INT` | No | Primary key (`PK_SchemaVersion`). 1 is the baseline, 2 is the hardening script. |
+| `Version` | `INT` | No | Primary key (`PK_SchemaVersion`). 1 is the baseline, 2 is hardening and 3 is transfer recovery. |
 | `Name` | `VARCHAR(128)` | No | The script name, for example `002_hardening`. |
 | `AppliedAt` | `DATETIMEOFFSET` | No | Default `SYSDATETIMEOFFSET()`. |
 
@@ -293,8 +303,9 @@ An operator view of progress per job, with no MRNs. One row per job, left-joined
 |---|---|---|---|
 | `mvr.Job` | `PK_Job` (`JobId`) | none | Unique `UX_Job_Sha256` (`SourceFileSha256`); `IX_Job_Status` (`Status`); `IX_Job_ProcessingFilePath` (`ProcessingFilePath`, from 002); checks `CK_Job_FinalOp`, `CK_Job_Status` (002); defaults on `CancelRequested`, `ResultsWritten`, `CreatedAt`. |
 | `mvr.Request` | `PK_Request` (`RequestPk`) | `FK_Request_Job` to `mvr.Job` | Unique `UX_Request_JobRequest` (`JobId`, `RequestId`); `IX_Request_Status` (`Status`, including `JobId`); check `CK_Request_Status` (002); default on `UpdatedAt`. |
-| `mvr.Transfer` | `PK_Transfer` (`TransferId`) | `FK_Transfer_Job` to `mvr.Job`; `FK_Transfer_Request` to `mvr.Request` | Unique filtered `UX_Transfer_MimJobId` (`MimJobId` where not null); `IX_Transfer_KindStatus` (`Kind`, `Status`, including `JobId`, `NextAttemptAt`); `IX_Transfer_Job` (`JobId`, rebuilt by 002 to add `Status`); `IX_Transfer_Status` (`Status`, including `Kind`, `JobId`, `NextAttemptAt`, from 002); checks `CK_Transfer_Kind`, `CK_Transfer_Status` (002); defaults on `Attempts` and `CreatedAt`. |
+| `mvr.Transfer` | `PK_Transfer` (`TransferId`) | `FK_Transfer_Job` to `mvr.Job`; `FK_Transfer_Request` to `mvr.Request` | Unique filtered `UX_Transfer_MimJobId` (`MimJobId` where not null); `IX_Transfer_KindStatus` (`Kind`, `Status`, including `JobId`, `NextAttemptAt`); `IX_Transfer_Job` (`JobId`, rebuilt by 002 to add `Status`); `IX_Transfer_Status` (`Status`, including `Kind`, `JobId`, `NextAttemptAt`, from 002); checks `CK_Transfer_Kind`, `CK_Transfer_Status` (002); filtered `IX_Transfer_NeedsReview` on held rows, defaults on `NeedsReview`, `Attempts` and `CreatedAt`. |
 | `mvr.RequestRetrieval` | `PK_RequestRetrieval` (`RequestPk`, `TransferId`) | `FK_RR_Request`, `FK_RR_Transfer` | `IX_RR_Transfer` (`TransferId`). |
+| `mvr.TransferJobId` | `PK_TransferJobId` (`MimJobId`) | `FK_TransferJobId_Transfer` | All job IDs, including split jobs. |
 | `mvr.RetrievedSeries` | `PK_RetrievedSeries` (`TransferId`, `SeriesInstanceUid`) | `FK_RS_Transfer` | none. |
 | `mvr.RequestSeries` | `PK_RequestSeries` (`RequestPk`, `SeriesInstanceUid`) | `FK_ReqS_Request`, `FK_ReqS_Transfer` (on `CopyTransferId`) | `IX_ReqS_CopyTransfer` (`CopyTransferId`, including `SeriesInstanceUid`). |
 | `mvr.AuditEvent` | `PK_AuditEvent` (`AuditEventId`) | none | `IX_Audit_Job` (`JobId`, `EventTime`); default on `EventTime`. |
@@ -302,7 +313,7 @@ An operator view of progress per job, with no MRNs. One row per job, left-joined
 
 Notes:
 
-- The unique index on `MimJobId` is what detects a MIM job ID returned for two transfers (SQL error 2601 or 2627),
+- The unique ID registry and the primary ID index detect a MIM job ID returned for two transfers (SQL error 2601 or 2627),
   which the engine turns into `FAILED` plus the audit event `MIM_JOB_ID_CONFLICT`.
 - 001 runs in one transaction and, if schema `mvr` already exists, switches itself off with a notice, so it is safe to run
   by mistake. 002 guards every change (`IF NOT EXISTS`, column and index checks) and records itself in
@@ -324,7 +335,7 @@ priority endpoints and so on) are not used.
 | `GET send-to-destinations` | `LocationResolver` | The locations MIM can send to: the staging AE (DCM) and the destination patient list (RPL). |
 | `POST transfer` | `Orchestrator` (retrievals and copies) | Starts a transfer. Returns an acknowledgement with one or more job IDs. |
 | `GET job-history/<jobId>` | `Orchestrator` (polling) | The status, failure reason, series list and times of one MIM job. HTTP 404 means MIM no longer has it. |
-| `GET recent-activity/<status>?updated-since=<time>` | `Orchestrator` (reconciliation) | Jobs updated since a time, with a given status. The time is sent as `yyyy-MM-ddTHH:mm:ss.fff+hhmm`, URL-escaped. |
+| `GET recent-activity/<status>?updated-since=<time>` | `Orchestrator` (exclusive COPY recovery only) | Jobs updated since a time, with a given status. The time is sent as `yyyy-MM-ddTHH:mm:ss.fff+hhmm`, URL-escaped. |
 
 ### The transfer body
 
@@ -348,14 +359,14 @@ modality and study date.
 
 | Reply | Outcome | Notes |
 |---|---|---|
-| 2xx with `acknowledged` true and job IDs, each non-empty, at most 64 characters, without a comma | `Accepted` | The IDs are stored. |
+| 2xx with `acknowledged` true and distinct job IDs, each non-empty, at most 64 characters, without padding or commas | `Accepted` | The IDs are stored. |
 | 2xx with anything else (no acknowledgement, no IDs, an unusable ID, unreadable body) | `Uncertain` | Codes `UNEXPECTED_RESPONSE` or `UNEXPECTED_JOB_ID`. |
 | The token file is missing, unreadable or undecryptable | `NotSent` | Code `TOKEN_UNAVAILABLE`. Nothing was sent. |
 | HTTP 401 or 403 | `NotSent` | The token is expired, revoked or lacks the `assistant` capability. |
 | HTTP 429 with no MIM error code | `NotSent` | MIM is throttling. |
 | No response within the HTTP timeout, or a network error | `Uncertain` | Codes `CLIENT_TIMEOUT` or `HTTP_ERROR`. |
-| HTTP 408 with no MIM error code | `Uncertain` | MIM may or may not have created a job. |
-| MIM error code `NO_SERIES` | `NoSeries` | Nothing matched. Comes back immediately. |
+| HTTP 408 with any body | `Uncertain` | MIM may or may not have created a job. |
+| HTTP 400 with MIM error code `NO_SERIES` | `NoSeries` | Nothing matched. Comes back immediately. |
 | MIM error code `FORWARD_TIME_OUT` | `Uncertain` | Does not prove whether a job was created. |
 | Any other reply with a status of 500 or more | `Uncertain` | |
 | Anything else (other 4xx, other MIM error codes) | `Rejected` | Permanent. |
@@ -364,7 +375,7 @@ Other calls (`GET`) throw a `MimApiException` on a non-success status (carrying 
 length), or with code `BAD_JSON` or `EMPTY` for an unreadable or empty body. No message, from `POST /transfer` or a
 `GET`, carries body text, including MIM's `userFriendlyMessage`: MIM could echo values from the filter, and these
 messages are logged and stored. The engine treats
-network errors and `MimApiException` as transient while polling and reconciling.
+network errors and `MimApiException` as transient while polling. An incomplete recovery scan leads to review.
 
 ## Options validation
 

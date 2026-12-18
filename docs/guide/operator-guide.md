@@ -42,13 +42,14 @@ Run these on a build machine, then on the server. The install script needs an el
    dotnet run --project tools/DocsBuilder -- --out artifacts/docs
    ```
 
-3. **Create the database.** Create an empty database, for example `MimVnaRetrieval`, then run the two scripts in
+3. **Create the database.** Create an empty database, for example `MimVnaRetrieval`, then run the three scripts in
    order. `001_create_schema.sql` is a one-time baseline (it skips itself if schema `mvr` already exists);
-   `002_hardening.sql` is safe to re-run.
+   `002_hardening.sql` and `003_transfer_recovery.sql` are safe to re-run. Use compatibility level 130 or later.
 
    ```powershell
    sqlcmd -S <server> -d MimVnaRetrieval -i sql\001_create_schema.sql
-   sqlcmd -S <server> -d MimVnaRetrieval -i sql\002_hardening.sql
+   sqlcmd -S <server> -d MimVnaRetrieval -b -i sql\002_hardening.sql
+   sqlcmd -S <server> -d MimVnaRetrieval -b -i sql\003_transfer_recovery.sql
    ```
 
    Then grant the service account access. The service needs no `DELETE` and no DDL rights:
@@ -179,10 +180,12 @@ Notes:
 The state is in SQL, so an upgrade is a stop, copy, migrate, start.
 
 1. Publish and build the docs as in steps 1 and 2 above.
-2. Run only `sql\002_hardening.sql` against the existing database **before** starting the new version. It is safe
-   to re-run, records itself in `mvr.SchemaVersion`, and a `CHECK` constraint that cannot be added means a row holds
-   an unexpected status: investigate before forcing it. Run later numbered scripts the same way. Do not re-run
-   `001`: it detects the existing schema and skips itself.
+2. Stop **every** worker using this database. Back up the database. Apply `sql\002_hardening.sql` and
+   `sql\003_transfer_recovery.sql` in order, with `sqlcmd -b`. Confirm version 3 in `mvr.SchemaVersion`.
+   Migration 003 reserves all existing primary and additional job IDs. Investigate any duplicate across transfers
+   before continuing. It also routes queued retries from the old no-match policy back to `UNKNOWN` for review.
+   Check historical failed transfers for unresolved remote work before restarting. Never mix worker versions
+   or roll back to a worker that ignores review holds.
 3. Re-run `install-service.ps1` with the same arguments (including `-DocsDir`). It stops the service, replaces the
    program files and both docs folders, re-applies the folder ACLs and the data-folder paths, and keeps your
    `appsettings.json`.
@@ -310,9 +313,30 @@ For a wider view use the view `mvr.vJobProgress` (no MRNs) described under [moni
 - anyone with the SQL rights can cancel any job. Who did it is recorded as `CANCEL_REQUESTED`, then the engine
   records `JOB_CANCELLED`. Grant those rights to operators only.
 
-A transfer that was `UNKNOWN` when the job was cancelled and is later put back in the queue by reconciliation stays
-`PENDING` and is never submitted, because pending work of a cancelled job is not picked up. See
-[known limitations](known-limitations.md#known-behaviour).
+A cancelled job can still have uncertain submissions. Their deadlines and review holds remain in force.
+
+## Reviewing uncertain transfers
+
+A failed local transfer may still be running in MIM. A review hold prevents other jobs from submitting overlapping
+work. It does not stop independent requests or cancel a remote job.
+
+1. Locate `NeedsReview = 1` rows in the query below. Use the protected job and transfer records to identify the
+   intended route, operation, series or search window. Check Assistant logs, in-flight work and destination contents.
+   Check the source as well for MOVE. An empty history alone cannot establish that nothing happened.
+2. Keep the hold if the result remains unclear. Confirm that no worker or remote operation can still send the
+   old request. Check pending overlaps, including work queued since the failure. Cancel redundant jobs and confirm
+   cancellation before release. Arrange a separate request for any work still needed only after verification.
+3. A designated reviewer with `EXECUTE` on `mvr.ReleaseTransferReview` can release the exact failed claim below.
+   Supply the observed transfer ID and claim token (SQL `NULL` only for a legacy null token) and a non-PHI ticket
+   reference. Restrict this permission to reviewers. The service does not need it.
+
+   ```sql
+   EXEC mvr.ReleaseTransferReview @transferId, @expectedClaim, @reference;
+   ```
+
+The procedure records the reviewer login and reference as `REVIEW_RELEASED` atomically with clearing the flag.
+It leaves the original transfer failed and the results unchanged. Other eligible queued work can run on the next tick.
+A stale token, a repeated release or an audit error leaves the hold unchanged.
 
 ## Monitoring
 
@@ -335,8 +359,8 @@ FROM mvr.Transfer WHERE JobId = @JobId ORDER BY TransferId;
 SELECT * FROM mvr.AuditEvent WHERE JobId = @JobId ORDER BY EventTime;
 
 -- Transfers waiting on a decision: uncertain submissions and stalls
-SELECT TransferId, JobId, Kind, Status, SubmittedAt, FailureReason
-FROM mvr.Transfer WHERE Status = 'UNKNOWN' OR FailureReason LIKE N'%verify in MIM%';
+SELECT TransferId, JobId, Kind, Status, SubmittedAt, ReconcileAt, NeedsReview, ClaimToken, FailureReason
+FROM mvr.Transfer WHERE Status = 'UNKNOWN' OR NeedsReview = 1;
 ```
 
 Event log messages worth alerting on:
@@ -348,9 +372,10 @@ Event log messages worth alerting on:
 | `Engine tick failed; retrying next cycle.` and `Intake cycle failed.` | Error | An unexpected error in a pass. The loop carries on. |
 | `Ingesting ... failed; rejecting it.` | Error | An unexpected error for one file; the file was rejected with a generic message. |
 | `Could not ingest ... (transient, ... consecutive failures)` | Warning | SQL, disk or MIM trouble. Logged on the 1st, 2nd, 4th, 8th ... consecutive failure of the same file. |
+| `requires manual review` | Error | Check the [review queue](#reviewing-uncertain-transfers). An overlapping transfer can be blocked. |
 | `outcome uncertain ... will reconcile` | Warning | A POST got no clear answer; see [reconciliation](process.md#reconciliation). |
 | `Job ... cancelled.` | Warning | A cancel was applied. |
-| `Job ...: transfer ... was no longer ... under this claim` | Warning | The result of a POST, of a [reconciliation](process.md#reconciliation) decision or of a [poll](process.md#poll-pass-2) was not written because the transfer changed after the engine claimed or read it: it was settled or claimed again by another writer. The line names what was not recorded: a MIM job ID, a job ID conflict, MIM's rejection with its error code, MIM's `NO_SERIES` answer (for a copy, the retry it would have scheduled or the `FAILED` mark of its last attempt), the return to `PENDING` after a submission that was not sent (with its error code), the `FAILED` mark or the resubmission that reconciliation would have written, or the `FINISHED` or `FAILED` mark a poll would have written, with its cause (for example a MIM job that failed, or one past the stall limit). The transfer row was not changed, and no audit event was written for it; the transfer stays as the other writer left it. A refused `FINISHED` mark of a retrieval also stores none of the series MIM listed, as the line says. If it repeats, look for a second instance or manual changes to `mvr.Transfer`. |
+| `Job ...: transfer ... was no longer ... under this claim` | Warning | The result of a POST, of a [reconciliation](process.md#reconciliation) decision or of a [poll](process.md#poll-pass-2) was not written because the transfer changed after the engine claimed or read it: it was settled or claimed again by another writer. The line names what was not recorded: a MIM job ID, a job ID conflict, MIM's rejection with its error code, MIM's `NO_SERIES` answer (for a copy, the retry it would have scheduled or the `FAILED` mark of its last attempt), the return to `PENDING` after a submission that was not sent (with its error code), the recovery or review decision, or the `FINISHED` or `FAILED` mark a poll would have written, with its cause (for example a MIM job that failed, or one past the stall limit). The transfer row was not changed, and no audit event was written for it; the transfer stays as the other writer left it. A refused `FINISHED` mark of a retrieval also stores none of the series MIM listed, as the line says. If it repeats, look for a second instance or manual changes to `mvr.Transfer`. |
 | `Job ... request ... was no longer PENDING` or `... was no longer COPYING` | Warning | A request's status change in [selection](process.md#selection) (pass 5) or [close-out](process.md#close-out) (pass 7) was not written because the request changed after the pass read it, for example a cancellation set it to `CANCELLED`. The line names what was not recorded: the `FAILED` or `CANCELLED` mark after a failed or cancelled retrieval, the selection with its outcome status (no decisions were stored and no copy was queued), or the `COMPLETED` or `FAILED` mark of a request whose copies have ended. The request stays as the other writer left it. If it repeats, look for a second instance or manual changes to `mvr.Request`. |
 | `Job ... was no longer active` | Warning | A close or a cancellation was not written because the job changed after the pass read it: a cancel request arrived (it is applied on the next pass), or something else had already ended the job. Nothing was changed. If it repeats, look for a second instance or manual changes to `mvr.Job`. |
 
@@ -405,8 +430,7 @@ operator-side symptoms.
 | Request message `k copies list fewer series than requested (unlisted: n MR, ...); see COPY_SERIES_UNLISTED in the audit trail.` | The request's per-copy warnings passed 1000 characters and were replaced by this one sentence; k is the number of copies that warned about this request's own series ("1 copy lists ..." when k is 1) and the list totals their unlisted series by modality. If the list is too long, its least frequent modalities are merged into one `n other modalities` entry; after that, later totals for a single modality are approximate, while k and the sum of the counts stay exact. The per-copy detail is in the `COPY_SERIES_UNLISTED` audit events. Check the request's series at the destination as for the single warning above. |
 | Copy `FAILED: ... lists none of the m series requested` | The series are not yet in the staging list, or MIM matched nothing. Check the staging list in the MIM client. |
 | Copy `FAILED: matched only n of m series` | Only for a copy with no stored series (`mvr.RequestSeries`), which is compared by count. Check the destination in the MIM client before resubmitting. |
-| Transfer `FAILED: Submission outcome unknown after n attempts` | Look in the MIM Assistant service log around `SubmittedAt` (table `mvr.Transfer`). |
-| Transfer `FAILED: ... unattributed MIM job(s) could belong to this transfer` | The service found MIM job(s) it could not safely match (see [reconciliation](known-limitations.md#verify-reconciliation)). Check MIM job history for that patient and time. Resubmit by hand only if nothing arrived. |
+| Transfer `FAILED: Submission outcome unknown.` | Check [review holds](#reviewing-uncertain-transfers). No automatic retry follows an uncertain submission. |
 | Transfer `FAILED` with a MIM job ID conflict | MIM returned a job ID already attached to another transfer (audit event `MIM_JOB_ID_CONFLICT`). Check both transfers in MIM. |
 | Transfer `FAILED: Still <MIM status> after n min` (for example `Still RUNNING after 245 min`) | The stall limit passed (audit event `TRANSFER_STALLED`). The MIM job may still be running; verify in MIM before resubmitting. |
 | Transfer `FAILED: MIM job history not found.` | MIM no longer knows the job ID and the stall limit passed. Check in MIM. |
@@ -446,10 +470,11 @@ is what the shipped file contains. A key you did not add after an upgrade runs w
 | `Service:MaxMergedWindowDays` | 120 | 120 | days | Longest span, first start to last end, into which overlapping windows of one patient and modality are merged. A single window longer than this is still retrieved on its own, not rejected. At least 1. |
 | `Service:MaxRowsPerJob` | 2000 | 2000 | rows | Most request rows in a job file; a larger file is rejected. At least 1. |
 | `Service:MaxSeriesPerCopyRequest` | 5 | 5 | series | Series in each staging-to-destination copy request. 1 sends one exact UID per request; above 1 sends an OR group of UIDs. 5 was verified against MIM in the pilot; a higher value is not. See [several series in one copy request](known-limitations.md#verify-or-group). At least 1. |
-| `Service:MaxSubmitAttempts` | 3 | 3 | count | Most submissions of one transfer to MIM, when an outcome is unknown and no MIM job is found, or when a copy finds no series yet. At least 1. |
-| `Service:ReconcileGraceMinutes` | 10 | 10 | minutes | How long after an uncertain submission the service keeps looking for the MIM job before it decides MIM never received it. At least 1. |
+| `Service:ExclusiveApiSubmitter` | `false` | `false` | boolean | Permit recovery of exact COPY requests by history. Enable only after [exclusive endpoint qualification](known-limitations.md#verify-reconciliation). This setting grants no access controls. |
+| `Service:MaxSubmitAttempts` | 3 | 3 | count | Maximum attempts for a copy explicitly answered `NO_SERIES`. At least 1. |
+| `Service:ReconcileGraceMinutes` | 10 | 10 | minutes | Fixed delay from claim to the [recovery decision](process.md#reconciliation). At least 1. Keep it longer than the HTTP timeout. |
 | `Service:CopyNoSeriesRetryMinutes` | 5 | 5 | minutes | Delay before a copy that MIM answered with "no series found" is tried again (Clinical may still be indexing). At least 1. |
-| `Service:RetrievalStallMinutes` | 240 | 240 | minutes | A retrieval still not finished in MIM this long after submission is marked `FAILED` for manual review (the MIM job is not cancelled). Also the time after which an uncertain retrieval that matches only unattributed jobs is failed. At least 1. |
+| `Service:RetrievalStallMinutes` | 240 | 240 | minutes | A retrieval still not finished in MIM this long after submission is marked `FAILED` for manual review (the MIM job is not cancelled). At least 1. |
 | `Service:CopyStallMinutes` | 60 | 60 | minutes | The same limit for copy transfers. At least 1. |
 | `Service:DefaultSource` | `OSU_RAD` | `OSU_RAD` | MIM name | Search source used when a job has no `--source`. No check of its own; the resulting job is checked against `Service:AllowedSources`. |
 | `Service:DefaultStagingAe` | a built-in MIM unique ID (the MIM-RECEIVER receiver) | same | MIM unique ID | Send-to destination (the staging AE) used when a job has no `--staging-ae`. Checked against `Service:AllowedStagingAes` for each job, not at startup. |

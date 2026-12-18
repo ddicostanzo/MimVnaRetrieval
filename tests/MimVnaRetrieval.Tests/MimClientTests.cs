@@ -118,6 +118,35 @@ public sealed class MimClientTests : IDisposable
         Assert.Equal(expected, result.Outcome);
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.BadGateway)]
+    public async Task A_no_series_body_on_an_uncertain_http_response_does_not_permit_a_retry(HttpStatusCode status)
+    {
+        var mim = Client(_ => Respond(status, "{\"machineParsableError\":\"NO_SERIES\"}"));
+        var result = await mim.TransferAsync("{}", CancellationToken.None);
+        Assert.Equal(TransferOutcome.Uncertain, result.Outcome);
+    }
+
+    [Fact]
+    public async Task Duplicate_job_ids_are_not_an_acknowledgement()
+    {
+        var mim = Client(_ => Respond(HttpStatusCode.OK, "{\"acknowledged\":true,\"jobIds\":[\"A\",\"a\"]}"));
+        Assert.Equal(TransferOutcome.Uncertain, (await mim.TransferAsync("{}", CancellationToken.None)).Outcome);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"jobs\":[null]}")]
+    [InlineData("{\"jobs\":[{\"jobId\":\"A\",\"status\":\"RUNNING\"}]}")]
+    public async Task A_missing_or_inconsistent_activity_list_invalidates_the_scan(string body)
+    {
+        var mim = Client(_ => Respond(HttpStatusCode.OK, body));
+        await Assert.ThrowsAsync<MimApiException>(() =>
+            mim.GetRecentActivityAsync("FINISHED", DateTimeOffset.UtcNow, CancellationToken.None));
+    }
+
     private sealed class FakeFactory(Func<HttpRequestMessage, HttpResponseMessage> respond) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) =>

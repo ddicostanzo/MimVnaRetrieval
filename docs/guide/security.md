@@ -152,19 +152,20 @@ Each row has a job ID, and a transfer ID where one applies; `Detail` is free tex
 | `JOB_COMPLETED_WITH_ISSUES` | `Orchestrator`, when a job closes with a `FAILED` or `REVIEW_REQUIRED` request, or with at least one copy that finished with an unlisted-series warning | The request counts per status, then `UNLISTED_COPIES=n` (only when n is above 0): the number of copy transfers that finished with the warning. A copy shared by several requests counts once. |
 | `SUBMIT_UNCERTAIN` | `Orchestrator`, after a POST with an unclear outcome | MIM's error code and message, or the client error. |
 | `TRANSFER_REJECTED` | `Orchestrator`, when MIM rejects a POST | The MIM error code and message. The transfer is `FAILED` and never retried. |
-| `RECONCILED` | `Orchestrator`, when an uncertain transfer adopts MIM job(s) | The adopted MIM job IDs. |
-| `RESUBMIT` | `Orchestrator`, when no MIM job was found and the transfer goes back in the queue | The attempt number and the grace period. |
-| `TRANSFER_FAILED` | `Orchestrator`, in four cases: a MIM job failed; a copy finished but its job history lists none of the requested series; an uncertain transfer had only unattributed candidate jobs past the stall limit; an uncertain transfer used all its attempts | MIM's failure reasons, or the explanation. |
-| `TRANSFER_STALLED` | `Orchestrator`, when a submitted transfer is still unfinished after the stall limit | The MIM status and the minutes elapsed. |
+| `RECONCILED` | `Orchestrator` recovered an exclusive COPY | Exact coverage and number of finished jobs. The IDs are in `mvr.TransferJobId`. |
+| `RESUBMIT` | `Orchestrator` scheduled a staging retry | Explicit `NO_SERIES` on HTTP 400. Older versions used this event for no-match retries. |
+| `REVIEW_RELEASED` | `mvr.ReleaseTransferReview` cleared a failed transfer hold | Reviewer login and non-PHI review reference. |
+| `TRANSFER_FAILED` | `Orchestrator` recorded a failed MIM job, a copy with no requested series listed, or an unresolved submission | Reason for failure or manual review. |
+| `TRANSFER_STALLED` | `Orchestrator` recorded a stalled job or unavailable history past the limit | Status and elapsed time, or the missing-history reason. |
 | `COPY_SERIES_UNLISTED` | `Orchestrator`, when a copy finishes in MIM but its job history leaves out some requested series | How many series were listed and requested, and the unlisted ones by count and modality (no UIDs). The transfer is `FINISHED`. |
-| `MIM_JOB_ID_CONFLICT` | `Orchestrator`, when MIM returns a job ID another transfer already tracks | The job ID and a note that the transfer was not resubmitted. |
+| `MIM_JOB_ID_CONFLICT` | An ID is already attached to another transfer | Conflict details and manual verification advice. |
 
 `JOB_ACCEPTED`, `JOB_WARNING`, `JOB_CANCELLED`, `JOB_COMPLETED`, `JOB_COMPLETED_WITH_ISSUES`, `RECONCILED`, `RESUBMIT`,
-`TRANSFER_FAILED`, `TRANSFER_STALLED` and `COPY_SERIES_UNLISTED` are written in the same SQL transaction as the change
+`REVIEW_RELEASED`, `TRANSFER_FAILED`, `TRANSFER_STALLED` and `COPY_SERIES_UNLISTED` are written in the same SQL transaction as the change
 they record, so neither exists without the other.
 
 `TRANSFER_REJECTED` and `MIM_JOB_ID_CONFLICT` are deliberately **not** in a transaction with the `FAILED` mark they
-record. MIM has already answered, and a transfer left `UNKNOWN` by a rolled-back mark could be submitted again. The
+record. MIM has already answered. The
 mark is committed first; the event is written straight after it in the same SQL batch, and only when the mark was
 applied. If writing the event fails, the transfer is `FAILED` without its event: the reason is still in the transfer's
 `FailureReason`, and the error is in the service log.

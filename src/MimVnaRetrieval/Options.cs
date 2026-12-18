@@ -78,18 +78,21 @@ public sealed class ServiceOptions
     public int MaxSeriesPerCopyRequest { get; set; } = 5;
 
     // Retry / reconciliation.
-    /// <summary>Most times one transfer is submitted to MIM. Used when a submission's outcome is unknown and no MIM job is found (resubmit while attempts are
-    /// fewer than this, else fail) and when a COPY finds no series in the staging list yet (retry while attempts are fewer than this, else fail).
+    /// <summary>Allows history recovery of exact COPY requests on an isolated, validated Assistant endpoint.
+    /// Default false. Enable only if this database is the sole submitter and split-job coverage is verified.
+    /// Does not enable replay, retrieval inference or MOVE inference.</summary>
+    public bool ExclusiveApiSubmitter { get; set; }
+    /// <summary>Maximum submissions when MIM explicitly answers NO_SERIES for a copy.
     /// Count. Default 3 (same in appsettings.json). Validation: at least 1.</summary>
     public int MaxSubmitAttempts { get; set; } = 3;
-    /// <summary>Minutes after a submission of unknown outcome before the service decides that MIM never received it (and resubmits or fails it);
-    /// until then it keeps looking for the matching MIM job. Minutes. Default 10 (same in appsettings.json). Validation: at least 1.</summary>
+    /// <summary>Minutes from the claim until the recovery decision. Unresolved submissions require manual review.
+    /// Default 10 (same in appsettings.json). Validation: at least 1.</summary>
     public int ReconcileGraceMinutes { get; set; } = 10;
     /// <summary>Minutes to wait before resubmitting a COPY or MOVE that MIM answered with "no series found" (the staging list may still be indexing
     /// series that just arrived). Minutes. Default 5 (same in appsettings.json). Validation: at least 1.</summary>
     public int CopyNoSeriesRetryMinutes { get; set; } = 5;
     /// <summary>Minutes after submission at which a RETRIEVE transfer that is still not finished in MIM is marked FAILED (stalled); the MIM job is not cancelled.
-    /// Also the time after which an unknown-outcome RETRIEVE whose only candidate MIM jobs cannot be attributed is failed, and after which a
+    /// Also the time after which a
     /// SUBMITTED RETRIEVE whose MIM job history MIM no longer returns is failed.
     /// Minutes. Default 240 (same in appsettings.json). Validation: at least 1.</summary>
     public int RetrievalStallMinutes { get; set; } = 240;

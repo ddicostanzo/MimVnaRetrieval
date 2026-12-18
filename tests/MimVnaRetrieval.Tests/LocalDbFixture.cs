@@ -6,7 +6,7 @@ using Microsoft.Extensions.Configuration;
 namespace MimVnaRetrieval.Tests;
 
 /// <summary>
-/// Creates a throw-away database on SQL Server LocalDB, applies sql/001_create_schema.sql, and drops it afterwards.
+/// Creates a throw-away database on SQL Server LocalDB, applies all schema scripts, and drops it afterwards.
 /// All seeded data is synthetic.
 /// </summary>
 public sealed class LocalDbFixture : IAsyncLifetime
@@ -82,9 +82,10 @@ VALUES ('test-job', 'tester', 'test.mimjob', @path, @sha, 'SRC', @sourceLocation
     {
         await using var cn = new SqlConnection(ConnectionString);
         return await cn.ExecuteScalarAsync<long>(@"
-INSERT INTO mvr.Transfer (JobId, Kind, Status, PayloadJson)
+INSERT INTO mvr.Transfer (JobId, Kind, Status, PayloadJson, Mrn)
 OUTPUT INSERTED.TransferId
-VALUES (@jobId, @kind, @status, '{}');", new { jobId, kind, status });
+VALUES (@jobId, @kind, @status, '{}', @mrn);",
+            new { jobId, kind, status, mrn = "SYNTH" + Guid.NewGuid().ToString("N")[..16] });
     }
 
     /// <summary>Runs arbitrary SQL against the test database (for seeding columns the helpers don't cover).</summary>

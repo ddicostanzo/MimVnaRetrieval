@@ -151,10 +151,10 @@ messages:
 |---|---|---|
 | `VNA retrieval failed:` | The archive retrieval did not work. The text after the colon is the reason. | Ask your administrator. |
 | `copy transfers failed:` | One or more copies to your destination failed. | Ask your administrator. Series that did copy are listed with `FINISHED` in `copy_status`. |
-| `Submission outcome unknown after` | The service could not tell whether MIM took the work, and gave up after several tries. | Ask your administrator to check MIM before you resubmit. |
+| `Submission outcome unknown.` | The service could not tell whether MIM accepted the work. The images may still arrive. | Ask your administrator to verify the outcome. Do not submit the request again while it is under review. |
 | `The MIM job may still be running; verify in MIM before resubmitting.` | A step ran longer than the time limit. | Ask your administrator to check MIM. The images may still arrive. |
 | `Selected series were not found in the staging list.` | The copy step could not find the series that was just retrieved. | Ask your administrator. |
-| `Retrieval cancelled.` | The job was cancelled. | Resubmit if you still need the data. |
+| `Retrieval cancelled.` | The job was cancelled. | Check with your administrator before resubmitting. |
 
 Give your administrator the job file name, the `request_id` and the `message`.
 
