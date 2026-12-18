@@ -138,7 +138,7 @@ public sealed class Orchestrator : BackgroundService
                 t.JobId, t.TransferId, jobIds[0]);
             return SubmitMark.Refused;
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627)
+        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number is 2601 or 2627 or 51004)
         {
             var why = jobIds.Count == 1
                 ? $"MIM returned job {jobIds[0]}, which another transfer already tracks. Not resubmitted; verify in MIM."
@@ -402,6 +402,22 @@ public sealed class Orchestrator : BackgroundService
         var due = await _repo.GetDueUnknownTransfersAsync(_opt.ReconcileGraceMinutes, ct);
         if (due.Count == 0) return;
 
+        // A durably recorded response is causal evidence, not a history candidate. Repair its
+        // local projection before consulting any optional exclusive recovery policy.
+        var unresolved = new List<TransferRecord>();
+        foreach (var t in due)
+        {
+            var ids = await _repo.GetAcknowledgedAttemptIdsAsync(t.TransferId, t.ClaimToken, _mim.RecoveryKey, ct);
+            if (ids.Length == 0)
+                unresolved.Add(t);
+            else
+                await IsolateAsync($"Projecting acknowledged transfer {t.TransferId}", async () =>
+                {
+                    if (await MarkSubmittedOrFlagConflictAsync(t, ids, null, ct) == SubmitMark.Refused)
+                        await RequireReviewAsync(t, ct);
+                }, ct);
+        }
+        due = unresolved;
         var eligible = due.Where(t => _opt.ExclusiveApiSubmitter && t.Kind == "COPY" && t.ClaimToken.HasValue &&
             t.SubmittedAt.HasValue && t.ReconcileAt.HasValue && t.RecoveryKey == _mim.RecoveryKey).ToList();
         foreach (var t in due.Except(eligible))
@@ -511,7 +527,7 @@ public sealed class Orchestrator : BackgroundService
 
             // Compare-and-swap claim: if another instance (or a cancel) got here first, do not POST.
             var claim = await _repo.BeginSubmitAsync(t.TransferId, ct, _opt.ReconcileGraceMinutes,
-                _opt.ExclusiveApiSubmitter ? _mim.RecoveryKey : null);
+                _opt.ExclusiveApiSubmitter ? _mim.RecoveryKey : null, t.PayloadJson, _mim.RecoveryKey);
             if (claim is null)
             {
                 _log.LogWarning("Job {JobId}: transfer {TransferId} was no longer eligible or overlapped another transfer when claimed; skipped.", t.JobId, t.TransferId);
@@ -527,6 +543,9 @@ public sealed class Orchestrator : BackgroundService
             // Not cancelled by service shutdown: an interrupted POST leaves MIM's outcome unknown (and the row in
             // reconciliation). The HTTP timeout still bounds it; the host shutdown timeout allows for it.
             var result = await _mim.TransferAsync(t.PayloadJson, CancellationToken.None);
+            // A response can be lost between HTTP and SQL, but once journaled it survives a
+            // failed projection or stale writer. Never send again to repair that local failure.
+            await _repo.RecordAttemptResponseAsync(claim.Value, result, CancellationToken.None);
             int attempt = t.Attempts + 1;
 
             if (result.Outcome == TransferOutcome.NotSent)

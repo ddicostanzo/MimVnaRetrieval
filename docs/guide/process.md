@@ -203,6 +203,11 @@ It covers all jobs in this database, including cancelled jobs with in-flight tra
   shared UID suffice regardless of destination. List identity uses server ID and list name. Incomplete UID links
   fall back to patient scope. Missing location fields cannot establish a separate route.
 
+- A retrieval and a COPY or MOVE for the same patient in either order, regardless of window, modality or route label.
+  Missing or blank patient identity cannot establish independence. A database is one conservative MIM scope.
+- An accepted response journaled without a binding or later reviewed release independently holds that patient,
+  even if the original transfer is no longer active.
+
 A concurrent claim that appeared after the list was read can still prevent submission. The transaction ends before HTTP.
 
 For each transfer:
@@ -210,11 +215,15 @@ For each transfer:
 1. The engine lock is checked again. If it was lost, the pass stops.
 2. The transfer is **claimed** with a compare-and-swap in SQL: `PENDING` to `UNKNOWN`, `Attempts` plus one,
    `SubmittedAt` now, a new `ClaimToken`, and only if the job is not cancel-requested. If the claim fails (another
-   instance or a cancel got there first), no POST is made.
+   instance or a cancel got there first), no POST is made. The exact UTF-8 body hash, endpoint fingerprint,
+   patient scope and immutable attempt sequence are committed in the same transaction; a changed queue payload
+   refuses the claim. A crash between this arm and the HTTP call remains uncertain.
 3. The first claim of a `VALIDATED` job moves the job to `RUNNING`.
 4. The body is POSTed to `transfer`. The POST is deliberately **not** cancelled by service shutdown (an interrupted POST
    would leave its outcome uncertain); the HTTP timeout still bounds it.
-5. The result decides what happens:
+5. The classified response and all accepted IDs are appended to the original claim before the mutable result
+   is projected. A failed local write cannot authorize a second POST. If the response is durable but projection
+   failed, Pass 3 can recover the direct receipt in the same endpoint configuration. The result decides what happens:
 
 | MIM answer | Engine result |
 |---|---|
@@ -227,7 +236,7 @@ For each transfer:
 
 For a rejection and for a job ID conflict, the `FAILED` mark is committed before its audit event (`TRANSFER_REJECTED`
 or `MIM_JOB_ID_CONFLICT`). An audit failure cannot undo the mark. The event is written only when the mark was applied. When it was not (another writer settled or claimed the
-transfer in the meantime), nothing is written and the service log has a warning. If writing the event fails, the
+transfer in the meantime), no status or success audit is written and the service log has a warning; the separately journaled receipt remains. If writing the event fails, the
 transfer stays `FAILED` and the error is logged.
 
 Every update after the POST applies only while the transfer still holds this submission's claim. When a `NO_SERIES`
@@ -389,7 +398,7 @@ decision time at the claim plus `Service:ReconcileGraceMinutes` (default 10). Be
 
 | Evidence | Action |
 |---|---|
-| Valid acknowledgement | Record all returned IDs in one transaction and poll them normally. No history search is needed. |
+| Valid acknowledgement (including a journaled direct reply on the same claim and endpoint) | Record all returned IDs in one transaction and poll them normally. No history search is needed. |
 | Shared endpoint (the default), legacy claim, changed endpoint or timeout, RETRIEVE or MOVE | Skip recent activity. Require manual review. |
 | Qualified exclusive COPY and a complete match | Adopt the IDs together, reserve them in `mvr.TransferJobId`, set `SUBMITTED` and audit `RECONCILED` atomically. Poll all IDs in pass 2. |
 | Missing, partial, conflicting or unavailable evidence | Set `FAILED` and `NeedsReview` and audit `TRANSFER_FAILED` atomically. No grace extension and no retry. |

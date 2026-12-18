@@ -38,8 +38,8 @@
 .NOTES
   After install:
     1. Edit appsettings.json in the install folder (SQL server, allow-lists). The data paths are already set.
-    2. Run sql\001_create_schema.sql, then sql\002_hardening.sql, and grant the service account access.
-       On an upgrade, run only sql\002_hardening.sql (safe to re-run).
+    2. Run sql\001_create_schema.sql, sql\002_hardening.sql, sql\003_transfer_recovery.sql, then sql\004_attempt_ledger.sql, and grant the service account access.
+       On an upgrade, stop all workers and run migrations 002, 003 and 004 (safe to re-run).
     3. As an administrator on THIS server:  & "$InstallDir\MimVnaRetrieval.exe" protect-token
     4. Start-Service MimVnaRetrieval
     5. Only with -DocsDir: share "$DataRoot\Docs" over SMB for the submitters. The script does NOT create the
@@ -170,4 +170,4 @@ if ($DocsDir) {
     Write-Warning 'Docs were not deployed (no -DocsDir). Re-run with -DocsDir <artifacts\docs> and -SubmitterGroup to deploy them.'
 }
 
-Write-Host "Installed. Next: review $settingsPath (SQL server, allow-lists), run sql\001_create_schema.sql then sql\002_hardening.sql (upgrade: 002 only), run 'MimVnaRetrieval.exe protect-token', then Start-Service $ServiceName."
+Write-Host "Installed. Next: review $settingsPath (SQL server, allow-lists), run SQL scripts 001 through 004 (upgrade: stop all workers, apply 002 through 004), run 'MimVnaRetrieval.exe protect-token', then Start-Service $ServiceName."

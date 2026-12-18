@@ -42,14 +42,15 @@ Run these on a build machine, then on the server. The install script needs an el
    dotnet run --project tools/DocsBuilder -- --out artifacts/docs
    ```
 
-3. **Create the database.** Create an empty database, for example `MimVnaRetrieval`, then run the three scripts in
+3. **Create the database.** Create an empty database, for example `MimVnaRetrieval`, then run the four scripts in
    order. `001_create_schema.sql` is a one-time baseline (it skips itself if schema `mvr` already exists);
-   `002_hardening.sql` and `003_transfer_recovery.sql` are safe to re-run. Use compatibility level 130 or later.
+   `002_hardening.sql`, `003_transfer_recovery.sql` and `004_attempt_ledger.sql` are safe to re-run. Use compatibility level 130 or later.
 
    ```powershell
    sqlcmd -S <server> -d MimVnaRetrieval -i sql\001_create_schema.sql
    sqlcmd -S <server> -d MimVnaRetrieval -b -i sql\002_hardening.sql
    sqlcmd -S <server> -d MimVnaRetrieval -b -i sql\003_transfer_recovery.sql
+   sqlcmd -S <server> -d MimVnaRetrieval -b -i sql\004_attempt_ledger.sql
    ```
 
    Then grant the service account access. The service needs no `DELETE` and no DDL rights:
@@ -180,10 +181,11 @@ Notes:
 The state is in SQL, so an upgrade is a stop, copy, migrate, start.
 
 1. Publish and build the docs as in steps 1 and 2 above.
-2. Stop **every** worker using this database. Back up the database. Apply `sql\002_hardening.sql` and
-   `sql\003_transfer_recovery.sql` in order, with `sqlcmd -b`. Confirm version 3 in `mvr.SchemaVersion`.
+2. Stop **every** worker using this database. Back up the database. Apply `sql\002_hardening.sql`,
+   `sql\003_transfer_recovery.sql` and `sql\004_attempt_ledger.sql` in order, with `sqlcmd -b`. Confirm version 4 in `mvr.SchemaVersion`.
    Migration 003 reserves all existing primary and additional job IDs. Investigate any duplicate across transfers
    before continuing. It also routes queued retries from the old no-match policy back to `UNKNOWN` for review.
+   Migration 004 starts the immutable attempt journal; it does not invent historical acknowledgements or sending times.
    Check historical failed transfers for unresolved remote work before restarting. Never mix worker versions
    or roll back to a worker that ignores review holds.
 3. Re-run `install-service.ps1` with the same arguments (including `-DocsDir`). It stops the service, replaces the
@@ -337,6 +339,32 @@ work. It does not stop independent requests or cancel a remote job.
 The procedure records the reviewer login and reference as `REVIEW_RELEASED` atomically with clearing the flag.
 It leaves the original transfer failed and the results unchanged. Other eligible queued work can run on the next tick.
 A stale token, a repeated release or an audit error leaves the hold unchanged.
+
+An accepted direct reply is also recorded on its original claim before the transfer is updated. If the worker
+stopped between those writes, Pass 3 can project the receipt on the same claim and endpoint without another POST.
+If the original claim is no longer current, or a late reply arrives after a review release, its independent hold
+continues to block the patient's overlapping work. Locate such holds using the following restricted query:
+
+```sql
+SELECT a.TransferId, a.ClaimToken, a.ArmedAt, e.EventTime
+FROM mvr.TransferAttempt a JOIN mvr.TransferAttemptEvent e ON e.ClaimToken = a.ClaimToken
+WHERE e.EventType = 'OBSERVED' AND e.Outcome = 'Accepted'
+  AND NOT EXISTS (SELECT 1 FROM mvr.TransferAttemptEvent d
+      WHERE d.ClaimToken = a.ClaimToken AND d.EventType IN ('BOUND','REVIEW_RELEASED','LATE_ACK_RELEASED')
+        AND d.EventId > e.EventId);
+```
+
+A designated reviewer may also be granted `EXECUTE` on `mvr.ReleaseUnprojectedAttempt`. Use it only after
+verifying the exact old attempt and confirming no work can still arrive, as in steps 1 and 2 above.
+The procedure refuses an in-flight transfer, leaves its status and ordinary review flag unchanged, and
+audits the claim and non-PHI reference.
+
+```sql
+EXEC mvr.ReleaseUnprojectedAttempt @transferId, @expectedClaim, @reference;
+```
+
+The ledger retains the patient scope and MIM job IDs; protect it as clinical data. Absence of a response row
+does not prove a POST was never sent. Do not edit or delete ledger rows.
 
 ## Monitoring
 

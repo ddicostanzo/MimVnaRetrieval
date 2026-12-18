@@ -19,7 +19,7 @@ public sealed class SchemaScriptTests : IAsyncLifetime
         await _db.ApplySqlScriptsAsync(); // must not throw
 
         await using var cn = new SqlConnection(_db.ConnectionString);
-        Assert.Equal(new[] { 1, 2, 3 }, (await cn.QueryAsync<int>("SELECT Version FROM mvr.SchemaVersion ORDER BY Version")).ToArray());
+        Assert.Equal(new[] { 1, 2, 3, 4 }, (await cn.QueryAsync<int>("SELECT Version FROM mvr.SchemaVersion ORDER BY Version")).ToArray());
         Assert.Equal(1, await cn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM mvr.Job"));
         Assert.Equal(-1, await cn.ExecuteScalarAsync<int>(
             "SELECT max_length FROM sys.columns WHERE object_id = OBJECT_ID('mvr.Transfer') AND name = 'AdditionalMimJobIds'"));
@@ -32,6 +32,10 @@ public sealed class SchemaScriptTests : IAsyncLifetime
         var known = await _db.SeedTransferAsync(job, TransferStatus.Submitted);
         var pending = await _db.SeedTransferAsync(job);
         await _db.ExecAsync(@"
+DROP TABLE mvr.TransferAttemptObservedJobId;
+DROP TABLE mvr.TransferAttemptEvent;
+DROP TABLE mvr.TransferAttempt;
+DELETE FROM mvr.SchemaVersion WHERE Version = 4;
 DROP TABLE mvr.TransferJobId;
 DROP INDEX IX_Transfer_NeedsReview ON mvr.Transfer;
 DELETE FROM mvr.SchemaVersion WHERE Version = 3;

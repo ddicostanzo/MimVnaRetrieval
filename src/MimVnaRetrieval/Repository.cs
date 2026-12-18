@@ -723,10 +723,16 @@ INSERT INTO mvr.AuditEvent (JobId, EventType, Detail) VALUES (@jobId, 'JOB_CANCE
     private const string NoOverlap = @"
 AND NOT EXISTS (
     SELECT 1 FROM mvr.Transfer b JOIN mvr.Job bj ON bj.JobId = b.JobId
-    WHERE b.TransferId <> t.TransferId AND b.Kind = t.Kind
+    WHERE b.TransferId <> t.TransferId
       AND (b.Status IN ('UNKNOWN','SUBMITTED') OR b.NeedsReview = 1)
       AND (
-        (t.Kind = 'RETRIEVE'
+        -- Cross-kind operations can read, write or delete the same patient's staging data.
+        -- One service/database is one MIM scope; distinct route strings do not prove isolation.
+        (b.Kind <> t.Kind AND (
+            NULLIF(LTRIM(RTRIM(t.Mrn)), '') IS NULL OR NULLIF(LTRIM(RTRIM(b.Mrn)), '') IS NULL
+            OR UPPER(LTRIM(RTRIM(t.Mrn))) = UPPER(LTRIM(RTRIM(b.Mrn)))))
+        OR
+        (b.Kind = t.Kind AND t.Kind = 'RETRIEVE'
           AND (t.Mrn IS NULL OR b.Mrn IS NULL OR UPPER(t.Mrn) = UPPER(b.Mrn))
           AND (t.Modality IS NULL OR b.Modality IS NULL OR UPPER(t.Modality) = UPPER(b.Modality))
           AND (t.WindowStart IS NULL OR b.WindowEnd IS NULL OR t.WindowStart <= b.WindowEnd)
@@ -735,7 +741,7 @@ AND NOT EXISTS (
               SELECT 1 WHERE JSON_VALUE(j.SourceLocationJson, '$.uniqueId') <> JSON_VALUE(bj.SourceLocationJson, '$.uniqueId')
                           OR JSON_VALUE(j.StagingLocationJson, '$.uniqueId') <> JSON_VALUE(bj.StagingLocationJson, '$.uniqueId')))
         OR
-        (t.Kind = 'COPY'
+        (b.Kind = t.Kind AND t.Kind = 'COPY'
           AND NOT EXISTS (
               SELECT 1 WHERE JSON_VALUE(j.StagingListJson, '$.serverId') <> JSON_VALUE(bj.StagingListJson, '$.serverId')
                           OR JSON_VALUE(j.StagingListJson, '$.patientListName') <> JSON_VALUE(bj.StagingListJson, '$.patientListName'))
@@ -750,6 +756,17 @@ AND NOT EXISTS (
                   OR (SELECT COUNT(DISTINCT SeriesInstanceUid) FROM mvr.RequestSeries WHERE CopyTransferId = t.TransferId) < t.ExpectedSeriesCount
                   OR (SELECT COUNT(DISTINCT SeriesInstanceUid) FROM mvr.RequestSeries WHERE CopyTransferId = b.TransferId) < b.ExpectedSeriesCount))))
       )
+)
+AND NOT EXISTS (
+    SELECT 1 FROM mvr.TransferAttempt a
+    JOIN mvr.TransferAttemptEvent e ON e.ClaimToken = a.ClaimToken
+    WHERE e.EventType = 'OBSERVED' AND e.Outcome = 'Accepted'
+      AND NOT EXISTS (
+          SELECT 1 FROM mvr.TransferAttemptEvent d
+          WHERE d.ClaimToken = a.ClaimToken AND d.EventType IN ('BOUND','REVIEW_RELEASED','LATE_ACK_RELEASED')
+            AND d.EventId > e.EventId)
+      AND (NULLIF(LTRIM(RTRIM(t.Mrn)), '') IS NULL OR NULLIF(LTRIM(RTRIM(a.Mrn)), '') IS NULL
+           OR UPPER(LTRIM(RTRIM(t.Mrn))) = UPPER(LTRIM(RTRIM(a.Mrn))))
 )";
 
     /// <summary>
@@ -807,8 +824,11 @@ ORDER BY TransferId", new { graceMinutes }, ct))).ToList();
     /// <param name="ct">Cancels the database call.</param>
     /// <param name="graceMinutes">Time until a recovery decision, fixed on this claim.</param>
     /// <param name="recoveryKey">Endpoint fingerprint in exclusive mode, otherwise null.</param>
+    /// <param name="expectedPayloadJson">Body read by the dispatcher; refuse a claim if its bytes have changed.</param>
+    /// <param name="endpointKey">Endpoint/timeout fingerprint recorded on every actual dispatch.</param>
     /// <returns>The new claim token, or null when the transfer was not claimed and must not be submitted.</returns>
-    public async Task<Guid?> BeginSubmitAsync(long transferId, CancellationToken ct, int graceMinutes = 10, string? recoveryKey = null)
+    public async Task<Guid?> BeginSubmitAsync(long transferId, CancellationToken ct, int graceMinutes = 10, string? recoveryKey = null,
+        string? expectedPayloadJson = null, string? endpointKey = null)
     {
         var claim = Guid.NewGuid();
         await using var cn = await OpenAsync(ct);
@@ -829,8 +849,61 @@ WHERE t.TransferId = @transferId AND t.Status = 'PENDING' AND j.CancelRequested 
   AND j.Status IN ('VALIDATED','RUNNING') AND t.NeedsReview = 0
 " + NoOverlap + @";
 SELECT @@ROWCOUNT;", new { transferId, claim, graceMinutes, recoveryKey }, ct, tx));
+        if (n != 1)
+        {
+            await tx.RollbackAsync(ct);
+            return null;
+        }
+        var payload = await cn.QuerySingleAsync<string>(Cmd(
+            "SELECT PayloadJson FROM mvr.Transfer WHERE TransferId = @transferId", new { transferId }, ct, tx));
+        // A stale queue must not send payload bytes different from the armed intent.
+        if (expectedPayloadJson is not null && !string.Equals(expectedPayloadJson, payload, StringComparison.Ordinal))
+        {
+            await tx.RollbackAsync(ct);
+            return null;
+        }
+        var payloadHash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload));
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.TransferAttempt (ClaimToken, TransferId, ArmedAt, PayloadSha256, EndpointKey, Mrn)
+SELECT @claim, TransferId, SubmittedAt, @payloadHash, @endpointKey, Mrn FROM mvr.Transfer WHERE TransferId = @transferId",
+            new { claim, transferId, payloadHash, endpointKey }, ct, tx));
         await tx.CommitAsync(ct);
-        return n == 1 ? claim : null;
+        return claim;
+    }
+
+    /// <summary>Persists the response on the original armed attempt before updating the mutable transfer.
+    /// A stale claim may still have been accepted; its evidence must never be attached to a newer claim.</summary>
+    internal async Task RecordAttemptResponseAsync(Guid claim, TransferResult result, CancellationToken ct)
+    {
+        await using var cn = await OpenAsync(ct);
+        await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
+        await cn.ExecuteAsync(Cmd(@"
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource = 'MimVnaRetrieval.Claim', @LockMode = 'Exclusive',
+    @LockOwner = 'Transaction', @LockTimeout = 5000;
+IF @rc < 0 THROW 51000, 'Could not serialize transfer claims.', 1;
+INSERT INTO mvr.TransferAttemptEvent (ClaimToken, EventType, Outcome, JobIds)
+VALUES (@claim, 'OBSERVED', @outcome, @ids);
+IF @outcome = 'Accepted'
+    INSERT INTO mvr.TransferAttemptObservedJobId (MimJobId, ClaimToken)
+    SELECT value, @claim FROM STRING_SPLIT(@ids, ',')",
+            new { claim, outcome = result.Outcome.ToString(), ids = result.Outcome == TransferOutcome.Accepted
+                ? string.Join(",", result.JobIds) : null }, ct, tx));
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>Returns a durable direct acknowledgement only for the same claim and endpoint.
+    /// Used to repair a lost local projection without another POST or a history match.</summary>
+    internal async Task<string[]> GetAcknowledgedAttemptIdsAsync(long transferId, Guid? claim, string endpointKey, CancellationToken ct)
+    {
+        if (!claim.HasValue) return [];
+        await using var cn = await OpenAsync(ct);
+        var ids = await cn.QuerySingleOrDefaultAsync<string>(Cmd(@"
+SELECT e.JobIds FROM mvr.TransferAttempt a JOIN mvr.TransferAttemptEvent e ON e.ClaimToken = a.ClaimToken
+WHERE a.TransferId = @transferId AND a.ClaimToken = @claim AND a.EndpointKey = @endpointKey
+  AND e.EventType = 'OBSERVED' AND e.Outcome = 'Accepted'",
+            new { transferId, claim, endpointKey }, ct));
+        return ids is null ? [] : ids.Split(',');
     }
 
     /// <summary>Undo BeginSubmit when the request certainly never reached MIM (token or auth failure, or 429 throttling). Does not consume an attempt.</summary>
@@ -885,6 +958,10 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
         await using var cn = await OpenAsync(ct);
         await using var tx = (SqlTransaction)await cn.BeginTransactionAsync(ct);
         var marked = await cn.ExecuteAsync(Cmd(@"
+DECLARE @rc int;
+EXEC @rc = sys.sp_getapplock @Resource = 'MimVnaRetrieval.Claim', @LockMode = 'Exclusive',
+    @LockOwner = 'Transaction', @LockTimeout = 5000;
+IF @rc < 0 THROW 51000, 'Could not serialize transfer claims.', 1;
 UPDATE t SET Status = 'SUBMITTED', MimJobId = @mimJobId, AdditionalMimJobIds = @additional, FailureReason = NULL
 FROM mvr.Transfer t JOIN mvr.Job j ON j.JobId = t.JobId
 WHERE t.TransferId = @transferId AND t.Status = 'UNKNOWN' AND (t.ClaimToken = @claim OR (t.ClaimToken IS NULL AND @claim IS NULL))"
@@ -895,11 +972,46 @@ WHERE t.TransferId = @transferId AND t.Status = 'UNKNOWN' AND (t.ClaimToken = @c
             await tx.RollbackAsync(ct);
             return false;
         }
+        // A receipt belongs to the original armed body, not an edited transfer under the same token.
+        var armedHash = await cn.QuerySingleOrDefaultAsync<byte[]>(Cmd(
+            "SELECT PayloadSha256 FROM mvr.TransferAttempt WHERE ClaimToken = @claim", new { claim }, ct, tx));
+        if (armedHash is not null)
+        {
+            var payload = await cn.QuerySingleAsync<string>(Cmd(
+                "SELECT PayloadJson FROM mvr.Transfer WHERE TransferId = @transferId", new { transferId }, ct, tx));
+            if (!armedHash.SequenceEqual(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(payload))))
+            {
+                await tx.RollbackAsync(ct);
+                return false;
+            }
+        }
+        // A response journaled for another claim is not available for adoption, even before projection.
+        var ids = additional is null ? mimJobId : mimJobId + "," + additional;
+        var observedIds = await cn.QuerySingleOrDefaultAsync<string>(Cmd(@"
+SELECT JobIds FROM mvr.TransferAttemptEvent WHERE ClaimToken = @claim AND EventType = 'OBSERVED' AND Outcome = 'Accepted'",
+            new { claim }, ct, tx));
+        if (observedIds is not null && (auditDetail is not null || !string.Equals(observedIds, ids, StringComparison.Ordinal)))
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        await cn.ExecuteAsync(Cmd(@"
+IF EXISTS (
+    SELECT 1 FROM STRING_SPLIT(@ids, ',') requested
+    JOIN mvr.TransferAttemptObservedJobId observed
+      ON observed.MimJobId = requested.value COLLATE Latin1_General_100_CI_AS
+    WHERE @claim IS NULL OR observed.ClaimToken <> @claim)
+    THROW 51004, 'A MIM job ID was observed on another attempt.', 1;",
+            new { ids, claim }, ct, tx));
         // Reserve every ID atomically, including collisions between a primary and a secondary or two secondaries.
         await cn.ExecuteAsync(Cmd(@"
 INSERT INTO mvr.TransferJobId (MimJobId, TransferId)
 SELECT value, @transferId FROM STRING_SPLIT(@ids, ',')",
-            new { transferId, ids = additional is null ? mimJobId : mimJobId + "," + additional }, ct, tx));
+            new { transferId, ids }, ct, tx));
+        await cn.ExecuteAsync(Cmd(@"
+INSERT INTO mvr.TransferAttemptEvent (ClaimToken, EventType, Outcome, JobIds)
+SELECT ClaimToken, 'BOUND', @provenance, @ids FROM mvr.TransferAttempt WHERE ClaimToken = @claim",
+            new { claim, provenance = auditDetail is null ? "Direct" : "Exclusive", ids }, ct, tx));
         if (auditDetail is not null)
             await cn.ExecuteAsync(Cmd(
                 "INSERT INTO mvr.AuditEvent (JobId, TransferId, EventType, Detail) VALUES (@jobId, @transferId, 'RECONCILED', @detail)",
@@ -965,7 +1077,9 @@ WHERE TransferId = @transferId AND Status = 'UNKNOWN' AND (ClaimToken = @claim O
     {
         await using var cn = await OpenAsync(ct);
         return await cn.ExecuteScalarAsync<int>(Cmd(@"
-SELECT COUNT(1) FROM mvr.TransferJobId WHERE MimJobId = @mimJobId",
+SELECT CASE WHEN EXISTS (SELECT 1 FROM mvr.TransferJobId WHERE MimJobId = @mimJobId)
+    OR EXISTS (SELECT 1 FROM mvr.TransferAttemptObservedJobId WHERE MimJobId = @mimJobId)
+    THEN 1 ELSE 0 END",
             new { mimJobId = Ansi(mimJobId, 64) }, ct)) > 0;
     }
 

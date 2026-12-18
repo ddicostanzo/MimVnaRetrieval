@@ -129,8 +129,10 @@ Describe 'install-service.ps1' {
         (Get-Content $files[0] -Raw) -match 'sc\.exe config \$ServiceName obj= \$ServiceAccount' | Should Be $true
     }
 
-    It 'tells the operator to run both SQL scripts' {
+    It 'tells the operator to run all recovery migrations' {
         (Get-Content $files[0] -Raw) -match '002_hardening\.sql' | Should Be $true
+        (Get-Content $files[0] -Raw) -match '003_transfer_recovery\.sql' | Should Be $true
+        (Get-Content $files[0] -Raw) -match '004_attempt_ledger\.sql' | Should Be $true
     }
 }
 

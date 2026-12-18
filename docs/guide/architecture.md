@@ -118,7 +118,7 @@ serializes overlap checks across different transfer rows. It is released before 
 ## Database schema
 
 Schema `mvr`, SQL Server 2016 or later. `sql/001_create_schema.sql` is the one-time baseline (it skips itself if the
-schema exists). Apply `sql/002_hardening.sql` and `sql/003_transfer_recovery.sql` in order at compatibility level 130 or later. The scripts
+schema exists). Apply `sql/002_hardening.sql`, `sql/003_transfer_recovery.sql` and `sql/004_attempt_ledger.sql` in order at compatibility level 130 or later. The scripts
 contain or produce PHI (MRNs, UIDs, descriptions): restrict access accordingly. The service needs
 `SELECT, INSERT, UPDATE` on the schema and nothing else.
 
@@ -221,6 +221,22 @@ Migration 003 backfills a case-insensitive unique `MimJobId` (`VARCHAR(64)`) and
 for each primary and additional ID. Acknowledgements and adoptions reserve all IDs in the transfer transaction.
 The primary and comma-separated columns on `mvr.Transfer` remain the polling and reporting representation.
 
+### Immutable attempt ledger (migration 004)
+
+- `mvr.TransferAttempt`: one immutable armed claim, keyed by a unique `ClaimToken` and monotonically allocated
+  `AttemptSequence` (gaps are allowed). Stores transfer ID, SQL armed time, exact UTF-8 payload SHA-256,
+  endpoint/timeout fingerprint, and the patient-scope snapshot. The claim and this row commit together.
+- `mvr.TransferAttemptEvent`: append-only observations, bindings and guarded release events, with SQL time.
+  `OBSERVED` stores the classified result and complete accepted ID batch; `BOUND` records the successful
+  direct or exclusive projection in the same transaction as the ID registry.
+  `REVIEW_RELEASED` and `LATE_ACK_RELEASED` document operator resolution of the claim hold.
+- `mvr.TransferAttemptObservedJobId`: all accepted IDs indexed by ID and claim; an observation is evidence, not
+  a unique ownership assignment. The unique `mvr.TransferJobId` registry still governs projected ownership.
+  An unprojected ID cannot be adopted by another attempt.
+
+No row is retroactively manufactured for a pre-004 claim. A missing response is uncertain, not proof of non-execution.
+The tables refuse UPDATE or DELETE; access remains restricted because patient scope, hashes and job IDs are sensitive.
+
 ### `mvr.RequestRetrieval`
 
 Links each request to the retrieval(s) that serve it (one per modality, merged across requests).
@@ -283,7 +299,7 @@ Added by 002. Records the migrations that have been applied.
 
 | Column | Type | Null | Meaning |
 |---|---|---|---|
-| `Version` | `INT` | No | Primary key (`PK_SchemaVersion`). 1 is the baseline, 2 is hardening and 3 is transfer recovery. |
+| `Version` | `INT` | No | Primary key (`PK_SchemaVersion`). 1 is the baseline, 2 is hardening, 3 is transfer recovery and 4 is the attempt ledger. |
 | `Name` | `VARCHAR(128)` | No | The script name, for example `002_hardening`. |
 | `AppliedAt` | `DATETIMEOFFSET` | No | Default `SYSDATETIMEOFFSET()`. |
 
